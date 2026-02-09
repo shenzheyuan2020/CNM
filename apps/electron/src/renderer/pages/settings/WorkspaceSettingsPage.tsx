@@ -21,10 +21,13 @@ import { cn } from '@/lib/utils'
 import { routes } from '@/lib/navigate'
 import { Spinner } from '@craft-agent/ui'
 import { RenameDialog } from '@/components/ui/rename-dialog'
+import { RemoteSshDialog, type RemoteSshSettings } from '@/components/ui/remote-ssh-dialog'
+import { RemoteFolderPickerDialog } from '@/components/ui/remote-folder-picker-dialog'
 import type { PermissionMode, ThinkingLevel, WorkspaceSettings } from '../../../shared/types'
 import { PERMISSION_MODE_CONFIG } from '@craft-agent/shared/agent/mode-types'
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVELS } from '@craft-agent/shared/agent/thinking-levels'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
+import { useI18n } from '@/context/I18nContext'
 
 import {
   SettingsSection,
@@ -44,6 +47,8 @@ export const meta: DetailsPageMeta = {
 // ============================================
 
 export default function WorkspaceSettingsPage() {
+  const { t } = useI18n()
+
   // Get model, onModelChange, and active workspace from context
   const appShellContext = useAppShellContext()
   const onModelChange = appShellContext.onModelChange
@@ -61,7 +66,17 @@ export default function WorkspaceSettingsPage() {
   const [wsThinkingLevel, setWsThinkingLevel] = useState<ThinkingLevel>(DEFAULT_THINKING_LEVEL)
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('ask')
   const [workingDirectory, setWorkingDirectory] = useState('')
+  const [remoteFolderPickerOpen, setRemoteFolderPickerOpen] = useState(false)
   const [localMcpEnabled, setLocalMcpEnabled] = useState(true)
+  const [remoteSsh, setRemoteSsh] = useState<RemoteSshSettings | undefined>(undefined)
+  const [remoteSshDialogOpen, setRemoteSshDialogOpen] = useState(false)
+  const [remoteSshDraft, setRemoteSshDraft] = useState<RemoteSshSettings>({
+    enabled: false,
+    host: '',
+    rootPath: '',
+    port: undefined,
+    args: undefined,
+  })
   const [isLoadingWorkspace, setIsLoadingWorkspace] = useState(true)
 
   // Mode cycling state
@@ -87,6 +102,7 @@ export default function WorkspaceSettingsPage() {
           setPermissionMode(settings.permissionMode || 'ask')
           setWorkingDirectory(settings.workingDirectory || '')
           setLocalMcpEnabled(settings.localMcpEnabled ?? true)
+          setRemoteSsh(settings.remoteSsh)
           // Load cyclable permission modes from workspace settings
           if (settings.cyclablePermissionModes && settings.cyclablePermissionModes.length >= 2) {
             setEnabledModes(settings.cyclablePermissionModes)
@@ -227,6 +243,12 @@ export default function WorkspaceSettingsPage() {
     if (!window.electronAPI) return
 
     try {
+      const isRemoteMode = !!(remoteSsh?.enabled && remoteSsh.host && remoteSsh.rootPath)
+      if (isRemoteMode) {
+        setRemoteFolderPickerOpen(true)
+        return
+      }
+
       const selectedPath = await window.electronAPI.openFolderDialog()
       if (selectedPath) {
         setWorkingDirectory(selectedPath)
@@ -256,6 +278,37 @@ export default function WorkspaceSettingsPage() {
     [updateWorkspaceSetting]
   )
 
+  const handleOpenRemoteSshDialog = useCallback(() => {
+    setRemoteSshDraft(remoteSsh ?? {
+      enabled: false,
+      host: '',
+      rootPath: '',
+      port: undefined,
+      args: undefined,
+    })
+    setRemoteSshDialogOpen(true)
+  }, [remoteSsh])
+
+  const handleSaveRemoteSsh = useCallback(async (value: RemoteSshSettings) => {
+    const trimmedHost = value.host.trim()
+    const trimmedRootPath = value.rootPath.trim()
+
+    const normalized: RemoteSshSettings = {
+      ...value,
+      host: trimmedHost,
+      rootPath: trimmedRootPath,
+    }
+
+    if (!normalized.host || !normalized.rootPath) {
+      normalized.enabled = false
+    }
+
+    setRemoteSshDraft(normalized)
+    setRemoteSsh(normalized)
+    setRemoteSshDialogOpen(false)
+    await updateWorkspaceSetting('remoteSsh', normalized)
+  }, [remoteSsh, updateWorkspaceSetting])
+
   const handleModeToggle = useCallback(
     async (mode: PermissionMode, checked: boolean) => {
       if (!window.electronAPI) return
@@ -267,7 +320,7 @@ export default function WorkspaceSettingsPage() {
 
       // Validate: at least 2 modes required
       if (newModes.length < 2) {
-        setModeCyclingError('At least 2 modes required')
+        setModeCyclingError(t('settings.workspace.modeCycling.minModesError'))
         // Auto-dismiss after 2 seconds
         setTimeout(() => {
           setModeCyclingError(null)
@@ -284,16 +337,16 @@ export default function WorkspaceSettingsPage() {
         console.error('Failed to save mode cycling settings:', error)
       }
     },
-    [enabledModes, updateWorkspaceSetting]
+    [enabledModes, updateWorkspaceSetting, t]
   )
 
   // Show empty state if no workspace is active
   if (!activeWorkspaceId) {
     return (
       <div className="h-full flex flex-col">
-        <PanelHeader title="Workspace Settings" actions={<HeaderMenu route={routes.view.settings('workspace')} helpFeature="workspaces" />} />
+        <PanelHeader title={t('settings.workspace.title')} actions={<HeaderMenu route={routes.view.settings('workspace')} helpFeature="workspaces" />} />
         <div className="flex-1 flex items-center justify-center">
-          <p className="text-sm text-muted-foreground">No workspace selected</p>
+          <p className="text-sm text-muted-foreground">{t('settings.workspace.noWorkspaceSelected')}</p>
         </div>
       </div>
     )
@@ -303,7 +356,7 @@ export default function WorkspaceSettingsPage() {
   if (isLoadingWorkspace) {
     return (
       <div className="h-full flex flex-col">
-        <PanelHeader title="Workspace Settings" actions={<HeaderMenu route={routes.view.settings('workspace')} helpFeature="workspaces" />} />
+        <PanelHeader title={t('settings.workspace.title')} actions={<HeaderMenu route={routes.view.settings('workspace')} helpFeature="workspaces" />} />
         <div className="flex-1 flex items-center justify-center">
           <Spinner className="text-muted-foreground" />
         </div>
@@ -313,17 +366,17 @@ export default function WorkspaceSettingsPage() {
 
   return (
     <div className="h-full flex flex-col">
-      <PanelHeader title="Workspace Settings" actions={<HeaderMenu route={routes.view.settings('workspace')} helpFeature="workspaces" />} />
+      <PanelHeader title={t('settings.workspace.title')} actions={<HeaderMenu route={routes.view.settings('workspace')} helpFeature="workspaces" />} />
       <div className="flex-1 min-h-0 mask-fade-y">
         <ScrollArea className="h-full">
           <div className="px-5 py-7 max-w-3xl mx-auto">
           <div className="space-y-8">
             {/* Workspace Info */}
-            <SettingsSection title="Workspace Info">
+            <SettingsSection title={t('settings.workspace.info.title')}>
               <SettingsCard>
                 <SettingsRow
-                  label="Name"
-                  description={wsName || 'Untitled'}
+                  label={t('settings.workspace.info.name.label')}
+                  description={wsName || t('settings.workspace.info.name.untitled')}
                   action={
                     <button
                       type="button"
@@ -333,12 +386,12 @@ export default function WorkspaceSettingsPage() {
                       }}
                       className="inline-flex items-center h-8 px-3 text-sm rounded-lg bg-background shadow-minimal hover:bg-foreground/[0.02] transition-colors"
                     >
-                      Edit
+                      {t('common.edit')}
                     </button>
                   }
                 />
                 <SettingsRow
-                  label="Icon"
+                  label={t('settings.workspace.info.icon.label')}
                   action={
                     <label className="cursor-pointer">
                       <input
@@ -349,7 +402,7 @@ export default function WorkspaceSettingsPage() {
                         disabled={isUploadingIcon}
                       />
                       <span className="inline-flex items-center h-8 px-3 text-sm rounded-lg bg-background shadow-minimal hover:bg-foreground/[0.02] transition-colors">
-                        {isUploadingIcon ? 'Uploading...' : 'Change'}
+                        {isUploadingIcon ? t('settings.workspace.info.icon.uploading') : t('common.change')}
                       </span>
                     </label>
                   }
@@ -376,7 +429,7 @@ export default function WorkspaceSettingsPage() {
               <RenameDialog
                 open={renameDialogOpen}
                 onOpenChange={setRenameDialogOpen}
-                title="Rename workspace"
+                title={t('settings.workspace.rename.title')}
                 value={wsNameEditing}
                 onValueChange={setWsNameEditing}
                 onSubmit={() => {
@@ -388,25 +441,25 @@ export default function WorkspaceSettingsPage() {
                   }
                   setRenameDialogOpen(false)
                 }}
-                placeholder="Enter workspace name..."
+                placeholder={t('settings.workspace.rename.placeholder')}
               />
             </SettingsSection>
 
             {/* Model */}
-            <SettingsSection title="Model">
+            <SettingsSection title={t('settings.workspace.model.title')}>
               <SettingsCard>
                 {/* When a custom API connection is active, model is fixed — show info instead of selector */}
                 {customModel ? (
                   <SettingsRow
-                    label="Default model"
-                    description="Set via API connection"
+                    label={t('settings.workspace.model.defaultModel.label')}
+                    description={t('settings.workspace.model.defaultModel.setViaApi')}
                   >
                     <span className="text-sm text-muted-foreground">{customModel}</span>
                   </SettingsRow>
                 ) : (
                   <SettingsMenuSelectRow
-                    label="Default model"
-                    description="AI model for new chats"
+                    label={t('settings.workspace.model.defaultModel.label')}
+                    description={t('settings.workspace.model.defaultModel.description')}
                     value={wsModel}
                     onValueChange={handleModelChange}
                     options={[
@@ -418,8 +471,8 @@ export default function WorkspaceSettingsPage() {
                   />
                 )}
                 <SettingsMenuSelectRow
-                  label="Thinking level"
-                  description="Reasoning depth for new chats"
+                  label={t('settings.workspace.model.thinkingLevel.label')}
+                  description={t('settings.workspace.model.thinkingLevel.description')}
                   value={wsThinkingLevel}
                   onValueChange={(v) => handleThinkingLevelChange(v as ThinkingLevel)}
                   options={THINKING_LEVELS.map(({ id, name, description }) => ({
@@ -432,11 +485,11 @@ export default function WorkspaceSettingsPage() {
             </SettingsSection>
 
             {/* Permissions */}
-            <SettingsSection title="Permissions">
+            <SettingsSection title={t('settings.workspace.permissions.title')}>
               <SettingsCard>
                 <SettingsMenuSelectRow
-                  label="Default mode"
-                  description="Control what AI can do"
+                  label={t('settings.workspace.permissions.defaultMode.label')}
+                  description={t('settings.workspace.permissions.defaultMode.description')}
                   value={permissionMode}
                   onValueChange={(v) => handlePermissionModeChange(v as PermissionMode)}
                   options={[
@@ -450,8 +503,8 @@ export default function WorkspaceSettingsPage() {
 
             {/* Mode Cycling */}
             <SettingsSection
-              title="Mode Cycling"
-              description="Select which modes to cycle through with Shift+Tab"
+              title={t('settings.workspace.modeCycling.title')}
+              description={t('settings.workspace.modeCycling.description')}
             >
               <SettingsCard>
                 {(['safe', 'ask', 'allow-all'] as const).map((m) => {
@@ -484,11 +537,11 @@ export default function WorkspaceSettingsPage() {
             </SettingsSection>
 
             {/* Advanced */}
-            <SettingsSection title="Advanced">
+            <SettingsSection title={t('settings.workspace.advanced.title')}>
               <SettingsCard>
                 <SettingsRow
-                  label="Default Working Directory"
-                  description={workingDirectory || 'Not set (uses session folder)'}
+                  label={t('settings.workspace.advanced.workingDirectory.label')}
+                  description={workingDirectory || t('settings.workspace.advanced.workingDirectory.notSet')}
                   action={
                     <div className="flex items-center gap-2">
                       {workingDirectory && (
@@ -497,7 +550,7 @@ export default function WorkspaceSettingsPage() {
                           onClick={handleClearWorkingDirectory}
                           className="inline-flex items-center h-8 px-3 text-sm rounded-lg bg-background shadow-minimal hover:bg-foreground/[0.02] transition-colors text-foreground/60 hover:text-foreground"
                         >
-                          Clear
+                          {t('common.clear')}
                         </button>
                       )}
                       <button
@@ -505,19 +558,82 @@ export default function WorkspaceSettingsPage() {
                         onClick={handleChangeWorkingDirectory}
                         className="inline-flex items-center h-8 px-3 text-sm rounded-lg bg-background shadow-minimal hover:bg-foreground/[0.02] transition-colors"
                       >
-                        Change...
+                        {t('common.change')}...
+                      </button>
+                    </div>
+                  }
+                />
+                <SettingsRow
+                  label={t('settings.workspace.advanced.remoteSsh.label')}
+                  description={
+                    remoteSsh?.enabled && remoteSsh.host && remoteSsh.rootPath
+                      ? t('settings.workspace.advanced.remoteSsh.enabled', { host: remoteSsh.host, path: remoteSsh.rootPath })
+                      : remoteSsh?.host && remoteSsh.rootPath
+                        ? t('settings.workspace.advanced.remoteSsh.configured', { host: remoteSsh.host, path: remoteSsh.rootPath })
+                        : t('settings.workspace.advanced.remoteSsh.disabled')
+                  }
+                  action={
+                    <div className="flex items-center gap-2">
+                      {remoteSsh && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setRemoteSsh(undefined)
+                            await updateWorkspaceSetting('remoteSsh', undefined)
+                          }}
+                          className="inline-flex items-center h-8 px-3 text-sm rounded-lg bg-background shadow-minimal hover:bg-foreground/[0.02] transition-colors text-foreground/60 hover:text-foreground"
+                        >
+                          {t('common.clear')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleOpenRemoteSshDialog}
+                        className="inline-flex items-center h-8 px-3 text-sm rounded-lg bg-background shadow-minimal hover:bg-foreground/[0.02] transition-colors"
+                      >
+                        {t('common.configure')}...
                       </button>
                     </div>
                   }
                 />
                 <SettingsToggle
-                  label="Local MCP Servers"
-                  description="Enable stdio subprocess servers"
+                  label={t('settings.workspace.advanced.localMcp.label')}
+                  description={t('settings.workspace.advanced.localMcp.description')}
                   checked={localMcpEnabled}
                   onCheckedChange={handleLocalMcpEnabledChange}
                 />
               </SettingsCard>
             </SettingsSection>
+
+            <RemoteSshDialog
+              open={remoteSshDialogOpen}
+              onOpenChange={setRemoteSshDialogOpen}
+              value={remoteSshDraft}
+              onValueChange={setRemoteSshDraft}
+              onSubmit={handleSaveRemoteSsh}
+              workspaceId={activeWorkspaceId ?? undefined}
+            />
+
+            {activeWorkspaceId && window.electronAPI && remoteSsh?.enabled && remoteSsh.host && remoteSsh.rootPath && (
+              <RemoteFolderPickerDialog
+                open={remoteFolderPickerOpen}
+                onOpenChange={setRemoteFolderPickerOpen}
+                workspaceId={activeWorkspaceId}
+                remoteSsh={remoteSsh}
+                value={workingDirectory}
+                onSelect={async (relPath) => {
+                  // Root = clear workingDirectory (use remote rootPath as default)
+                  if (!relPath) {
+                    setWorkingDirectory('')
+                    await updateWorkspaceSetting('workingDirectory', undefined)
+                    return
+                  }
+
+                  setWorkingDirectory(relPath)
+                  await updateWorkspaceSetting('workingDirectory', relPath)
+                }}
+              />
+            )}
 
           </div>
         </div>

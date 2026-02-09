@@ -12,3 +12,11 @@ export type {
   AuthType,
   OAuthCredentials,
 } from '@craft-agent/core/types';
+
+/**
+ * UI language setting stored in ~/.craft-agent/config.json.
+ * - `system`: follow OS/browser language preference.
+ * - `en`: English.
+ * - `zh-CN`: Simplified Chinese.
+ */
+export type UiLanguageSetting = 'system' | 'en' | 'zh-CN';

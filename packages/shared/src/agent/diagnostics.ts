@@ -197,8 +197,11 @@ async function checkWorkspaceToken(_workspaceId: string): Promise<CheckResult> {
 async function validateApiKeyWithAnthropic(apiKey: string, baseUrl?: string | null): Promise<CheckResult> {
   try {
     const client = new Anthropic({
-      apiKey,
-      ...(baseUrl ? { baseURL: baseUrl } : {})
+      ...(baseUrl ? { baseURL: baseUrl } : {}),
+      ...(baseUrl
+        ? { authToken: apiKey, apiKey: null }   // Bearer for custom URLs
+        : { apiKey, authToken: null }           // x-api-key for Anthropic direct
+      ),
     });
     const result = await client.models.list();
     const modelCount = result.data?.length ?? 0;

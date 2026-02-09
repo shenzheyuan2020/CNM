@@ -1,7 +1,7 @@
 // Capture errors in the isolated preload context and forward to Sentry
 import '@sentry/electron/preload'
 import { contextBridge, ipcRenderer } from 'electron'
-import { IPC_CHANNELS, type SessionEvent, type ElectronAPI, type FileAttachment, type AuthType } from '../shared/types'
+import { IPC_CHANNELS, type SessionEvent, type ElectronAPI, type FileAttachment, type AuthType, type UiLanguageSetting } from '../shared/types'
 
 const api: ElectronAPI = {
   // Session management
@@ -80,6 +80,15 @@ const api: ElectronAPI = {
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.SYSTEM_THEME_CHANGED, handler)
     }
+  },
+
+  // UI language
+  getUiLanguage: () => ipcRenderer.invoke(IPC_CHANNELS.UI_LANGUAGE_GET),
+  setUiLanguage: (language: UiLanguageSetting) => ipcRenderer.invoke(IPC_CHANNELS.UI_LANGUAGE_SET, language),
+  onUiLanguageChanged: (callback: (language: UiLanguageSetting) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, language: UiLanguageSetting) => callback(language)
+    ipcRenderer.on(IPC_CHANNELS.UI_LANGUAGE_CHANGED, handler)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.UI_LANGUAGE_CHANGED, handler)
   },
 
   // System
@@ -204,6 +213,22 @@ const api: ElectronAPI = {
   // Filesystem search (for @ mention file selection)
   searchFiles: (basePath: string, query: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.FS_SEARCH, basePath, query),
+
+  // Remote SSH helpers (folder preview + file search + file pull)
+  sshTest: (workspaceId: string, remoteSshOverride?: import('../shared/types').WorkspaceSettings['remoteSsh']) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SSH_TEST, workspaceId, remoteSshOverride),
+  sshDetectClaude: (workspaceId: string, remoteSshOverride?: import('../shared/types').WorkspaceSettings['remoteSsh']) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SSH_DETECT_CLAUDE, workspaceId, remoteSshOverride),
+  sshListDir: (workspaceId: string, remoteDir?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SSH_LIST_DIR, workspaceId, remoteDir),
+  sshSearch: (workspaceId: string, basePath: string, query: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SSH_SEARCH, workspaceId, basePath, query),
+  sshPullFile: (workspaceId: string, filePath: string, remoteCwd?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SSH_PULL_FILE, workspaceId, filePath, remoteCwd),
+  sshGetSavedHosts: () => ipcRenderer.invoke(IPC_CHANNELS.SSH_GET_SAVED_HOSTS),
+  sshGetPassword: (workspaceId: string) => ipcRenderer.invoke(IPC_CHANNELS.SSH_GET_PASSWORD, workspaceId),
+  sshSetPassword: (workspaceId: string, password: string) => ipcRenderer.invoke(IPC_CHANNELS.SSH_SET_PASSWORD, workspaceId, password),
+  sshDeletePassword: (workspaceId: string) => ipcRenderer.invoke(IPC_CHANNELS.SSH_DELETE_PASSWORD, workspaceId),
   // Debug: send renderer logs to main process log file
   debugLog: (...args: unknown[]) =>
     ipcRenderer.send(IPC_CHANNELS.DEBUG_LOG, ...args),

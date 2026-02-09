@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from "react"
-import { formatDistanceToNow, formatDistanceToNowStrict, isToday, isYesterday, format, startOfDay } from "date-fns"
+import { formatDistanceToNow, formatDistanceToNowStrict, isToday, isYesterday, startOfDay } from "date-fns"
 import type { Locale } from "date-fns"
 import { MoreHorizontal, Flag, Copy, Link2Off, CloudUpload, Globe, RefreshCw, Inbox } from "lucide-react"
 import { toast } from "sonner"
@@ -50,6 +50,7 @@ import { useSession } from "@/hooks/useSession"
 import { useFocusZone, useRovingTabIndex } from "@/hooks/keyboard"
 import { useNavigation, useNavigationState, routes, isChatsNavigation, type ChatFilter } from "@/contexts/NavigationContext"
 import { useFocusContext } from "@/context/FocusContext"
+import { useI18n } from "@/context/I18nContext"
 import { getSessionTitle } from "@/utils/session"
 import type { SessionMeta } from "@/atoms/sessions"
 import type { ViewConfig } from "@craft-agent/shared/views"
@@ -79,20 +80,10 @@ const shortTimeLocale: Pick<Locale, 'formatDistance'> = {
 }
 
 /**
- * Format a date for the date header
- * Returns "Today", "Yesterday", or formatted date like "Dec 19"
- */
-function formatDateHeader(date: Date): string {
-  if (isToday(date)) return "Today"
-  if (isYesterday(date)) return "Yesterday"
-  return format(date, "MMM d")
-}
-
-/**
  * Group sessions by date (day boundary)
  * Returns array of { date, sessions } sorted by date descending
  */
-function groupSessionsByDate(sessions: SessionMeta[]): Array<{ date: Date; label: string; sessions: SessionMeta[] }> {
+function groupSessionsByDate(sessions: SessionMeta[]): Array<{ date: Date; sessions: SessionMeta[] }> {
   const groups = new Map<string, { date: Date; sessions: SessionMeta[] }>()
 
   for (const session of sessions) {
@@ -106,13 +97,9 @@ function groupSessionsByDate(sessions: SessionMeta[]): Array<{ date: Date; label
     groups.get(key)!.sessions.push(session)
   }
 
-  // Sort groups by date descending and add labels
+  // Sort groups by date descending
   return Array.from(groups.values())
     .sort((a, b) => b.date.getTime() - a.date.getTime())
-    .map(group => ({
-      ...group,
-      label: formatDateHeader(group.date),
-    }))
 }
 
 /**
@@ -337,6 +324,7 @@ function SessionItem({
   const [todoMenuOpen, setTodoMenuOpen] = useState(false)
   // Tracks which label badge's LabelValuePopover is open (by index), null = all closed
   const [openLabelIndex, setOpenLabelIndex] = useState<number | null>(null)
+  const { t } = useI18n()
 
   // Get current todo state from session properties
   const currentTodoState = getSessionTodoState(item)
@@ -398,7 +386,7 @@ function SessionItem({
                 role="button"
                 aria-haspopup="menu"
                 aria-expanded={todoMenuOpen}
-                aria-label="Change todo state"
+                aria-label={t('sessionList.aria.changeTodoState')}
                 onContextMenu={(e) => {
                   e.preventDefault()
                   e.stopPropagation()
@@ -465,7 +453,7 @@ function SessionItem({
               )}
               {!item.isProcessing && hasUnreadMessages(item) && (
                 <span className="shrink-0 px-1.5 py-0.5 text-[10px] font-medium rounded bg-accent text-white">
-                  New
+                  {t('sessionList.badge.new')}
                 </span>
               )}
 
@@ -482,7 +470,7 @@ function SessionItem({
                 )}
                 {item.lastMessageRole === 'plan' && (
                   <span className="shrink-0 h-[18px] px-1.5 text-[10px] font-medium rounded bg-success/10 text-success flex items-center whitespace-nowrap">
-                    Plan
+                    {t('sessionList.badge.plan')}
                   </span>
                 )}
                 {permissionMode && (
@@ -580,37 +568,37 @@ function SessionItem({
                     <StyledDropdownMenuContent align="start">
                       <StyledDropdownMenuItem onClick={() => window.electronAPI.openUrl(item.sharedUrl!)}>
                         <Globe />
-                        Open in Browser
+                        {t('session.menu.openInBrowser')}
                       </StyledDropdownMenuItem>
                       <StyledDropdownMenuItem onClick={async () => {
                         await navigator.clipboard.writeText(item.sharedUrl!)
-                        toast.success('Link copied to clipboard')
+                        toast.success(t('session.toast.linkCopied'))
                       }}>
                         <Copy />
-                        Copy Link
+                        {t('session.menu.copyLink')}
                       </StyledDropdownMenuItem>
                       <StyledDropdownMenuItem onClick={async () => {
                         const result = await window.electronAPI.sessionCommand(item.id, { type: 'updateShare' })
                         if (result?.success) {
-                          toast.success('Share updated')
+                          toast.success(t('session.toast.shareUpdated'))
                         } else {
-                          toast.error('Failed to update share', { description: result?.error })
+                          toast.error(t('session.toast.shareUpdateFailed'), { description: result?.error })
                         }
                       }}>
                         <RefreshCw />
-                        Update Share
+                        {t('session.menu.updateShare')}
                       </StyledDropdownMenuItem>
                       <StyledDropdownMenuSeparator />
                       <StyledDropdownMenuItem onClick={async () => {
                         const result = await window.electronAPI.sessionCommand(item.id, { type: 'revokeShare' })
                         if (result?.success) {
-                          toast.success('Sharing stopped')
+                          toast.success(t('session.toast.sharingStopped'))
                         } else {
-                          toast.error('Failed to stop sharing', { description: result?.error })
+                          toast.error(t('session.toast.stopSharingFailed'), { description: result?.error })
                         }
                       }} variant="destructive">
                         <Link2Off />
-                        Stop Sharing
+                        {t('session.menu.stopSharing')}
                       </StyledDropdownMenuItem>
                     </StyledDropdownMenuContent>
                   </DropdownMenu>
@@ -645,7 +633,7 @@ function SessionItem({
                   : "bg-yellow-300/10 border border-yellow-600/20 text-yellow-800"
               )}
               style={{ boxShadow: isSelected ? '0 1px 2px 0 rgba(234, 179, 8, 0.3)' : '0 1px 2px 0 rgba(133, 77, 14, 0.15)' }}
-              title="Matches found (⌘G next, ⌘⇧G prev)"
+              title={t('sessionList.matchesTooltip')}
             >
               {chatMatchCount}
             </span>
@@ -828,6 +816,18 @@ export function SessionList({
   const [session] = useSession()
   const { navigate } = useNavigation()
   const navState = useNavigationState()
+  const { t, locale } = useI18n()
+
+  const dateHeaderFormatter = useMemo(
+    () => new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }),
+    [locale],
+  )
+
+  const formatDateHeader = useCallback((date: Date): string => {
+    if (isToday(date)) return t('common.today')
+    if (isYesterday(date)) return t('common.yesterday')
+    return dateHeaderFormatter.format(date)
+  }, [t, dateHeaderFormatter])
 
   // Pre-flatten label tree once for efficient ID lookups in each SessionItem
   const flatLabels = useMemo(() => flattenLabels(labels), [labels])
@@ -1116,36 +1116,36 @@ export function SessionList({
   const handleFlagWithToast = useCallback((sessionId: string) => {
     if (!onFlag) return
     onFlag(sessionId)
-    toast('Conversation flagged', {
-      description: 'Added to your flagged items',
+    toast(t('session.toast.conversationFlagged'), {
+      description: t('session.toast.conversationFlaggedDescription'),
       action: onUnflag ? {
-        label: 'Undo',
+        label: t('common.undo'),
         onClick: () => onUnflag(sessionId),
       } : undefined,
     })
-  }, [onFlag, onUnflag])
+  }, [onFlag, onUnflag, t])
 
   const handleUnflagWithToast = useCallback((sessionId: string) => {
     if (!onUnflag) return
     onUnflag(sessionId)
-    toast('Flag removed', {
-      description: 'Removed from flagged items',
+    toast(t('session.toast.flagRemoved'), {
+      description: t('session.toast.flagRemovedDescription'),
       action: onFlag ? {
-        label: 'Undo',
+        label: t('common.undo'),
         onClick: () => onFlag(sessionId),
       } : undefined,
     })
-  }, [onFlag, onUnflag])
+  }, [onFlag, onUnflag, t])
 
   const handleDeleteWithToast = useCallback(async (sessionId: string): Promise<boolean> => {
     // Confirmation dialog is shown by handleDeleteSession in App.tsx
     // We await so toast only shows after successful deletion (if user confirmed)
     const deleted = await onDelete(sessionId)
     if (deleted) {
-      toast('Conversation deleted')
+      toast(t('session.toast.conversationDeleted'))
     }
     return deleted
-  }, [onDelete])
+  }, [onDelete, t])
 
   // Roving tabindex for keyboard navigation
   // During search: enabled but moveFocus=false so focus stays on search input
@@ -1250,9 +1250,9 @@ export function SessionList({
           <EmptyMedia variant="icon">
             <Inbox />
           </EmptyMedia>
-          <EmptyTitle>No conversations yet</EmptyTitle>
+          <EmptyTitle>{t('sessionList.empty.title')}</EmptyTitle>
           <EmptyDescription>
-            Conversations with your agent appear here. Start one to get going.
+            {t('sessionList.empty.description')}
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent>
@@ -1266,7 +1266,7 @@ export function SessionList({
             }}
             className="inline-flex items-center h-7 px-3 text-xs font-medium rounded-[8px] bg-background shadow-minimal hover:bg-foreground/[0.03] transition-colors"
           >
-            New Conversation
+            {t('sessionList.empty.newConversation')}
           </button>
         </EmptyContent>
       </Empty>
@@ -1297,20 +1297,20 @@ export function SessionList({
           className="flex flex-col pb-14 min-w-0"
           data-focus-zone="session-list"
           role="listbox"
-          aria-label="Sessions"
+          aria-label={t('sessionList.aria.sessions')}
         >
           {/* No results message when in search mode */}
           {isSearchMode && flatItems.length === 0 && !isSearchingContent && (
             <div className="flex flex-col items-center justify-center py-12 px-4">
-              <p className="text-sm text-muted-foreground">No conversations found</p>
+              <p className="text-sm text-muted-foreground">{t('session.search.noConversationsFound')}</p>
               <p className="text-xs text-muted-foreground/60 mt-0.5">
-                Searched titles and message content
+                {t('session.search.searchedTitlesAndContent')}
               </p>
               <button
                 onClick={() => onSearchChange?.('')}
                 className="text-xs text-foreground hover:underline mt-2"
               >
-                Clear search
+                {t('session.search.clearSearch')}
               </button>
             </div>
           )}
@@ -1321,14 +1321,14 @@ export function SessionList({
               {/* No results in current filter message */}
               {matchingFilterItems.length === 0 && otherResultItems.length > 0 && (
                 <div className="px-4 py-3 text-sm text-muted-foreground">
-                  No results in current filter
+                  {t('session.search.noResultsInCurrentFilter')}
                 </div>
               )}
 
               {/* Matching Filters section - flat list, no date grouping */}
               {matchingFilterItems.length > 0 && (
                 <>
-                  <SessionListSectionHeader label="In Current View" />
+                  <SessionListSectionHeader label={t('session.search.section.inCurrentView')} />
                   {matchingFilterItems.map((item, index) => {
                     const flatIndex = sessionIndexMap.get(item.id) ?? 0
                     const itemProps = getItemProps(item, flatIndex)
@@ -1375,7 +1375,7 @@ export function SessionList({
               {/* Other Matches section - flat list, no date grouping */}
               {otherResultItems.length > 0 && (
                 <>
-                  <SessionListSectionHeader label="Other Conversations" />
+                  <SessionListSectionHeader label={t('session.search.section.otherConversations')} />
                   {otherResultItems.map((item, index) => {
                     const flatIndex = sessionIndexMap.get(item.id) ?? 0
                     const itemProps = getItemProps(item, flatIndex)
@@ -1423,7 +1423,7 @@ export function SessionList({
             /* Normal mode: show date-grouped sessions */
             dateGroups.map((group) => (
               <div key={group.date.toISOString()}>
-                <SessionListSectionHeader label={group.label} />
+                <SessionListSectionHeader label={formatDateHeader(group.date)} />
                 {group.sessions.map((item, indexInGroup) => {
                   const flatIndex = sessionIndexMap.get(item.id) ?? 0
                   const itemProps = getItemProps(item, flatIndex)
@@ -1480,11 +1480,11 @@ export function SessionList({
       <RenameDialog
         open={renameDialogOpen}
         onOpenChange={setRenameDialogOpen}
-        title="Rename conversation"
+        title={t('session.rename.title')}
         value={renameName}
         onValueChange={setRenameName}
         onSubmit={handleRenameSubmit}
-        placeholder="Enter a name..."
+        placeholder={t('session.rename.placeholder')}
       />
     </div>
   )

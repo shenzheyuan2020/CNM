@@ -15,6 +15,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { HeaderMenu } from '@/components/ui/HeaderMenu'
 import { routes } from '@/lib/navigate'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
+import { useI18n } from '@/context/I18nContext'
 
 import {
   SettingsSection,
@@ -33,6 +34,8 @@ export const meta: DetailsPageMeta = {
 // ============================================
 
 export default function InputSettingsPage() {
+  const { t } = useI18n()
+
   // Auto-capitalisation state
   const [autoCapitalisation, setAutoCapitalisation] = useState(true)
 
@@ -80,23 +83,23 @@ export default function InputSettingsPage() {
 
   return (
     <div className="h-full flex flex-col">
-      <PanelHeader title="Input" actions={<HeaderMenu route={routes.view.settings('input')} />} />
+      <PanelHeader title={t('settings.input.title')} actions={<HeaderMenu route={routes.view.settings('input')} />} />
       <div className="flex-1 min-h-0 mask-fade-y">
         <ScrollArea className="h-full">
           <div className="px-5 py-7 max-w-3xl mx-auto">
             <div className="space-y-8">
               {/* Typing Behavior */}
-              <SettingsSection title="Typing" description="Control how text is entered in the chat input.">
+              <SettingsSection title={t('settings.input.typing.title')} description={t('settings.input.typing.description')}>
                 <SettingsCard>
                   <SettingsToggle
-                    label="Auto capitalisation"
-                    description="Automatically capitalise the first letter when typing a message."
+                    label={t('settings.input.typing.autoCapitalisation.label')}
+                    description={t('settings.input.typing.autoCapitalisation.description')}
                     checked={autoCapitalisation}
                     onCheckedChange={handleAutoCapitalisationChange}
                   />
                   <SettingsToggle
-                    label="Spell check"
-                    description="Underline misspelled words while typing."
+                    label={t('settings.input.typing.spellCheck.label')}
+                    description={t('settings.input.typing.spellCheck.description')}
                     checked={spellCheck}
                     onCheckedChange={handleSpellCheckChange}
                   />
@@ -104,16 +107,24 @@ export default function InputSettingsPage() {
               </SettingsSection>
 
               {/* Send Behavior */}
-              <SettingsSection title="Sending" description="Choose how to send messages.">
+              <SettingsSection title={t('settings.input.sending.title')} description={t('settings.input.sending.description')}>
                 <SettingsCard>
                   <SettingsMenuSelectRow
-                    label="Send message with"
-                    description="Keyboard shortcut for sending messages"
+                    label={t('settings.input.sending.sendWith.label')}
+                    description={t('settings.input.sending.sendWith.description')}
                     value={sendMessageKey}
                     onValueChange={handleSendMessageKeyChange}
                     options={[
-                      { value: 'enter', label: 'Enter', description: 'Use Shift+Enter for new lines' },
-                      { value: 'cmd-enter', label: '⌘ Enter', description: 'Use Enter for new lines' },
+                      {
+                        value: 'enter',
+                        label: t('settings.input.sending.option.enter.label'),
+                        description: t('settings.input.sending.option.enter.description'),
+                      },
+                      {
+                        value: 'cmd-enter',
+                        label: t('settings.input.sending.option.cmdEnter.label'),
+                        description: t('settings.input.sending.option.cmdEnter.description'),
+                      },
                     ]}
                   />
                 </SettingsCard>

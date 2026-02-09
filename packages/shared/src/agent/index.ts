@@ -1,6 +1,8 @@
 export * from './craft-agent.ts';
 export * from './errors.ts';
 export * from './options.ts';
+export * from './remote-ssh.ts';
+export * from './ssh-config-parser.ts';
 
 // Export session-scoped-tools - tools scoped to a specific session
 export {

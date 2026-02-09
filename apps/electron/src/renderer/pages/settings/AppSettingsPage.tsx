@@ -34,6 +34,7 @@ import { useUpdateChecker } from '@/hooks/useUpdateChecker'
 import { useOnboarding } from '@/hooks/useOnboarding'
 import { OnboardingWizard } from '@/components/onboarding'
 import { useAppShellContext } from '@/context/AppShellContext'
+import { useI18n } from '@/context/I18nContext'
 
 export const meta: DetailsPageMeta = {
   navigator: 'settings',
@@ -46,6 +47,7 @@ export const meta: DetailsPageMeta = {
 
 export default function AppSettingsPage() {
   const { refreshCustomModel } = useAppShellContext()
+  const { t } = useI18n()
 
   // API Connection state (read-only display — editing is done via OnboardingWizard overlay)
   const [authType, setAuthType] = useState<AuthType>('api_key')
@@ -130,17 +132,17 @@ export default function AppSettingsPage() {
 
   return (
     <div className="h-full flex flex-col">
-      <PanelHeader title="App Settings" actions={<HeaderMenu route={routes.view.settings('app')} helpFeature="app-settings" />} />
+      <PanelHeader title={t('settings.app.title')} actions={<HeaderMenu route={routes.view.settings('app')} helpFeature="app-settings" />} />
       <div className="flex-1 min-h-0 mask-fade-y">
         <ScrollArea className="h-full">
           <div className="px-5 py-7 max-w-3xl mx-auto">
           <div className="space-y-8">
             {/* Notifications */}
-            <SettingsSection title="Notifications">
+            <SettingsSection title={t('settings.app.notifications.title')}>
               <SettingsCard>
                 <SettingsToggle
-                  label="Desktop notifications"
-                  description="Get notified when AI finishes working in a chat."
+                  label={t('settings.app.notifications.desktop.label')}
+                  description={t('settings.app.notifications.desktop.description')}
                   checked={notificationsEnabled}
                   onCheckedChange={handleNotificationsEnabledChange}
                 />
@@ -148,16 +150,16 @@ export default function AppSettingsPage() {
             </SettingsSection>
 
             {/* API Connection */}
-            <SettingsSection title="API Connection" description="How your AI agents connect to language models.">
+            <SettingsSection title={t('settings.app.api.title')} description={t('settings.app.api.description')}>
               <SettingsCard>
                 <SettingsRow
-                  label="Connection type"
+                  label={t('settings.app.api.connectionType')}
                   description={
                     authType === 'oauth_token' && hasCredential
-                      ? 'Claude Pro/Max — using your Claude subscription'
+                      ? t('settings.app.api.connectionType.claudeSubscription')
                       : authType === 'api_key' && hasCredential
-                        ? 'API Key — Anthropic, OpenRouter, or compatible API'
-                        : 'Not configured'
+                        ? t('settings.app.api.connectionType.apiKey')
+                        : t('settings.app.api.connectionType.notConfigured')
                   }
                 >
                   <Button
@@ -165,7 +167,7 @@ export default function AppSettingsPage() {
                     size="sm"
                     onClick={openApiSetup}
                   >
-                    Edit
+                    {t('settings.app.api.edit')}
                   </Button>
                 </SettingsRow>
               </SettingsCard>
@@ -198,7 +200,7 @@ export default function AppSettingsPage() {
                 <button
                   onClick={closeApiSetup}
                   className="p-1.5 rounded-[6px] transition-all bg-background shadow-minimal text-muted-foreground/50 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  title="Close (Esc)"
+                  title={t('settings.app.api.closeEsc')}
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -206,23 +208,28 @@ export default function AppSettingsPage() {
             </FullscreenOverlayBase>
 
             {/* About */}
-            <SettingsSection title="About">
+            <SettingsSection title={t('settings.app.about.title')}>
               <SettingsCard>
-                <SettingsRow label="Version">
+                <SettingsRow label={t('settings.app.about.version')}>
                   <div className="flex items-center gap-2">
                     <span className="text-muted-foreground">
-                      {updateChecker.updateInfo?.currentVersion ?? 'Loading...'}
+                      {updateChecker.updateInfo?.currentVersion ?? t('settings.app.about.loading')}
                     </span>
                     {/* Show downloading indicator when update is being downloaded */}
                     {updateChecker.isDownloading && updateChecker.updateInfo?.latestVersion && (
                       <div className="flex items-center gap-2 text-muted-foreground text-sm">
                         <Spinner className="w-3 h-3" />
-                        <span>Downloading v{updateChecker.updateInfo.latestVersion} ({updateChecker.downloadProgress}%)</span>
+                        <span>
+                          {t('settings.app.about.downloading', {
+                            version: updateChecker.updateInfo.latestVersion,
+                            progress: updateChecker.downloadProgress,
+                          })}
+                        </span>
                       </div>
                     )}
                   </div>
                 </SettingsRow>
-                <SettingsRow label="Check for updates">
+                <SettingsRow label={t('settings.app.about.checkForUpdates')}>
                   <Button
                     variant="outline"
                     size="sm"
@@ -232,20 +239,20 @@ export default function AppSettingsPage() {
                     {isCheckingForUpdates ? (
                       <>
                         <Spinner className="mr-1.5" />
-                        Checking...
+                        {t('settings.app.about.checking')}
                       </>
                     ) : (
-                      'Check Now'
+                      t('settings.app.about.checkNow')
                     )}
                   </Button>
                 </SettingsRow>
                 {updateChecker.isReadyToInstall && updateChecker.updateInfo?.latestVersion && (
-                  <SettingsRow label="Update ready">
+                  <SettingsRow label={t('settings.app.about.updateReady')}>
                     <Button
                       size="sm"
                       onClick={updateChecker.installUpdate}
                     >
-                      Restart to Update to v{updateChecker.updateInfo.latestVersion}
+                      {t('settings.app.about.restartToUpdate', { version: updateChecker.updateInfo.latestVersion })}
                     </Button>
                   </SettingsRow>
                 )}

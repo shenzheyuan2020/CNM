@@ -7,6 +7,7 @@ import { CraftAgent, type AgentEvent, setPermissionMode, type PermissionMode, un
 import { sessionLog, isDebugMode, getLogFilePath } from './logger'
 import { createSdkMcpServer } from '@anthropic-ai/claude-agent-sdk'
 import type { WindowManager } from './window-manager'
+import { RemoteSessionHandler, getRemoteSession, shouldUseRemoteMode, getRemoteSessionPassword, type RemoteSshConfig } from './remote-session'
 import {
   loadStoredConfig,
   getWorkspaces,
@@ -323,6 +324,7 @@ interface ManagedSession {
   id: string
   workspace: Workspace
   agent: CraftAgent | null  // Lazy-loaded - null until first message
+  remoteSession: RemoteSessionHandler | null  // For remote agent mode
   messages: Message[]
   isProcessing: boolean
   lastMessageAt: number
@@ -802,23 +804,28 @@ export class SessionManager {
         delete process.env.CLAUDE_CODE_OAUTH_TOKEN
 
         if (billing.apiKey) {
-          process.env.ANTHROPIC_API_KEY = billing.apiKey
+          // Use Bearer token auth for non-Anthropic endpoints (OpenRouter, Vercel AI Gateway, etc.)
+          process.env.ANTHROPIC_AUTH_TOKEN = billing.apiKey
+          delete process.env.ANTHROPIC_API_KEY
           sessionLog.info(`Using custom provider at ${customBaseUrl}`)
         } else {
-          // Set a placeholder key for providers like Ollama that don't validate keys
-          process.env.ANTHROPIC_API_KEY = 'not-needed'
-          sessionLog.warn('Custom base URL configured but no API key set. Using placeholder key (works for Ollama, will fail for OpenRouter).')
+          // Set a placeholder token for providers like Ollama that don't validate auth
+          process.env.ANTHROPIC_AUTH_TOKEN = 'ollama'
+          delete process.env.ANTHROPIC_API_KEY
+          sessionLog.warn('Custom base URL configured but no API key set. Using placeholder token (works for Ollama, will fail for providers requiring auth).')
         }
       } else if (billing.type === 'oauth_token' && billing.claudeOAuthToken) {
         // Priority 2: Claude Max subscription via OAuth token (direct Anthropic only)
         process.env.CLAUDE_CODE_OAUTH_TOKEN = billing.claudeOAuthToken
         delete process.env.ANTHROPIC_API_KEY
+        delete process.env.ANTHROPIC_AUTH_TOKEN
         delete process.env.ANTHROPIC_BASE_URL
         sessionLog.info('Set Claude Max OAuth Token')
       } else if (billing.apiKey) {
         // Priority 3: API key with default Anthropic endpoint
         process.env.ANTHROPIC_API_KEY = billing.apiKey
         delete process.env.CLAUDE_CODE_OAUTH_TOKEN
+        delete process.env.ANTHROPIC_AUTH_TOKEN
         delete process.env.ANTHROPIC_BASE_URL
         sessionLog.info('Set Anthropic API Key')
       } else {
@@ -1540,6 +1547,197 @@ export class SessionManager {
       thinkingLevel: defaultThinkingLevel,
       sessionFolderPath: getSessionStoragePath(workspaceRootPath, storedSession.id),
       hidden: options?.hidden,
+    }
+  }
+
+  /**
+   * Send a message using Remote Agent mode.
+   * This executes Claude Code CLI on the remote machine via SSH.
+   */
+  private async sendMessageRemote(
+    managed: ManagedSession,
+    message: string,
+    sshConfig: NonNullable<typeof loadWorkspaceConfig extends (path: string) => infer R ? R extends { defaults?: { remoteSsh?: infer S } } ? S : never : never>,
+    sendSpan: ReturnType<typeof perf.span>,
+    myGeneration: number
+  ): Promise<void> {
+    const sessionId = managed.id
+
+    sessionLog.info(`[RemoteSession] Using Remote Agent mode for session ${sessionId}`)
+    sessionLog.info(`[RemoteSession] Host: ${sshConfig.host}, Path: ${sshConfig.rootPath}`)
+
+    // Get password from credential store
+    const password = await getRemoteSessionPassword(managed.workspace.id)
+
+    // Create remote session handler
+    const remoteSession = getRemoteSession({
+      sessionId,
+      workspaceId: managed.workspace.id,
+      sshConfig: sshConfig as RemoteSshConfig,
+      workingDirectory: managed.workingDirectory || sshConfig.rootPath,
+      model: managed.model,
+      password,
+    })
+
+    // Store reference for interrupt handling
+    managed.remoteSession = remoteSession
+
+    // Set up event handlers
+    const cleanup = () => {
+      remoteSession.removeAllListeners()
+      managed.remoteSession = null
+    }
+
+    // Track accumulated text for final message
+    let accumulatedText = ''
+    const turnId = `turn_${Date.now()}`
+
+    remoteSession.on('text_delta', (delta: string) => {
+      accumulatedText += delta
+      managed.streamingText = accumulatedText
+
+      this.sendEvent({
+        type: 'text_delta',
+        sessionId,
+        delta,
+        turnId,
+      }, managed.workspace.id)
+    })
+
+    remoteSession.on('text_complete', (text: string) => {
+      // Create assistant message
+      const assistantMessage: Message = {
+        id: generateMessageId(),
+        role: 'assistant',
+        content: text,
+        timestamp: Date.now(),
+      }
+      managed.messages.push(assistantMessage)
+      managed.lastMessageRole = 'assistant'
+      managed.lastFinalMessageId = assistantMessage.id
+
+      this.sendEvent({
+        type: 'text_complete',
+        sessionId,
+        text,
+        turnId,
+      }, managed.workspace.id)
+    })
+
+    remoteSession.on('thinking', (thinking: string) => {
+      // Create thinking message
+      const thinkingMessage: Message = {
+        id: generateMessageId(),
+        role: 'assistant',
+        content: '',
+        thinking,
+        timestamp: Date.now(),
+      }
+      managed.messages.push(thinkingMessage)
+
+      // Note: We don't emit a separate thinking event as it's included in the message
+    })
+
+    remoteSession.on('tool_start', (data: { toolName: string; toolUseId: string; toolInput: Record<string, unknown> }) => {
+      this.sendEvent({
+        type: 'tool_start',
+        sessionId,
+        toolName: data.toolName,
+        toolUseId: data.toolUseId,
+        toolInput: data.toolInput,
+        turnId,
+      }, managed.workspace.id)
+    })
+
+    remoteSession.on('tool_result', (data: { toolUseId: string; result: string; isError?: boolean }) => {
+      this.sendEvent({
+        type: 'tool_result',
+        sessionId,
+        toolUseId: data.toolUseId,
+        toolName: '', // Remote mode doesn't provide tool name in result
+        result: data.result,
+        turnId,
+      }, managed.workspace.id)
+    })
+
+    remoteSession.on('error', (error: string) => {
+      sessionLog.error(`[RemoteSession] Error: ${error}`)
+      this.sendEvent({
+        type: 'error',
+        sessionId,
+        error,
+      }, managed.workspace.id)
+    })
+
+    remoteSession.on('complete', (data: { costUsd?: number; durationMs?: number }) => {
+      // Check if we're still the current generation
+      if (managed.processingGeneration !== myGeneration) {
+        sessionLog.info(`[RemoteSession] Ignoring complete - superseded by newer request`)
+        return
+      }
+
+      // If we accumulated text but didn't get text_complete, create the message now
+      if (accumulatedText && !managed.messages.some(m => m.content === accumulatedText)) {
+        const assistantMessage: Message = {
+          id: generateMessageId(),
+          role: 'assistant',
+          content: accumulatedText,
+          timestamp: Date.now(),
+        }
+        managed.messages.push(assistantMessage)
+        managed.lastMessageRole = 'assistant'
+        managed.lastFinalMessageId = assistantMessage.id
+      }
+
+      managed.isProcessing = false
+      managed.streamingText = ''
+
+      // Persist session
+      this.persistSession(managed)
+
+      // Send complete event
+      this.sendEvent({
+        type: 'complete',
+        sessionId,
+        tokenUsage: data.costUsd ? {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          contextTokens: 0,
+          costUsd: data.costUsd,
+        } : undefined,
+      }, managed.workspace.id)
+
+      cleanup()
+      sendSpan.end()
+    })
+
+    remoteSession.on('interrupted', () => {
+      managed.isProcessing = false
+      managed.streamingText = ''
+
+      this.sendEvent({
+        type: 'interrupted',
+        sessionId,
+      }, managed.workspace.id)
+
+      cleanup()
+      sendSpan.end()
+    })
+
+    // Send the message
+    sendSpan.mark('remote.sending')
+    const success = await remoteSession.sendMessage(message)
+
+    if (!success) {
+      managed.isProcessing = false
+      this.sendEvent({
+        type: 'error',
+        sessionId,
+        error: 'Failed to send message to remote agent',
+      }, managed.workspace.id)
+      cleanup()
+      sendSpan.end()
     }
   }
 
@@ -2632,7 +2830,18 @@ export class SessionManager {
     // Start perf span for entire sendMessage flow
     const sendSpan = perf.span('session.sendMessage', { sessionId })
 
-    // Get or create the agent (lazy loading)
+    // Check if this session should use Remote Agent mode
+    const workspaceRootPath = managed.workspace.rootPath
+    const wsConfig = loadWorkspaceConfig(workspaceRootPath)
+    const sshConfig = wsConfig?.defaults?.remoteSsh
+
+    if (shouldUseRemoteMode(sshConfig)) {
+      // Use Remote Agent mode - execute on remote machine via SSH
+      await this.sendMessageRemote(managed, message, sshConfig!, sendSpan, myGeneration)
+      return
+    }
+
+    // Local Agent mode - get or create the agent (lazy loading)
     const agent = await this.getOrCreateAgent(managed)
     sendSpan.mark('agent.ready')
 

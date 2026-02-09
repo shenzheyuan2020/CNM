@@ -7,6 +7,7 @@
 // Types
 export type {
   WorkspaceConfig,
+  RemoteSshWorkspaceConfig,
   CreateWorkspaceInput,
   LoadedWorkspace,
   WorkspaceSummary,

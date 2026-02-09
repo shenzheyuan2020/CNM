@@ -1,6 +1,7 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { Provider as JotaiProvider } from 'jotai'
+import { I18nProvider } from './context/I18nContext'
 import { ThemeProvider } from './context/ThemeContext'
 import { Toaster } from './components/ui/sonner'
 import { PlaygroundApp } from './playground/PlaygroundApp'
@@ -13,10 +14,12 @@ ensureMockElectronAPI()
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <JotaiProvider>
-      <ThemeProvider>
-        <PlaygroundApp />
-        <Toaster />
-      </ThemeProvider>
+      <I18nProvider>
+        <ThemeProvider>
+          <PlaygroundApp />
+          <Toaster />
+        </ThemeProvider>
+      </I18nProvider>
     </JotaiProvider>
   </React.StrictMode>
 )

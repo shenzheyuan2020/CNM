@@ -39,8 +39,8 @@ export type {
 // Import and re-export auth types for onboarding
 // Use types-only subpaths to avoid pulling in Node.js dependencies
 import type { AuthState, SetupNeeds } from '@craft-agent/shared/auth/types';
-import type { AuthType } from '@craft-agent/shared/config/types';
-export type { AuthState, SetupNeeds, AuthType };
+import type { AuthType, UiLanguageSetting } from '@craft-agent/shared/config/types';
+export type { AuthState, SetupNeeds, AuthType, UiLanguageSetting };
 
 // Import source types for session source selection
 import type { LoadedSource, FolderSourceConfig, SourceConnectionStatus } from '@craft-agent/shared/sources/types';
@@ -82,6 +82,16 @@ export interface FileSearchResult {
   path: string
   type: 'file' | 'directory'
   relativePath: string  // Path relative to search base
+}
+
+/**
+ * Remote filesystem entry (SSH).
+ * Returned by SSH_LIST_DIR for remote folder browsing/preview.
+ */
+export interface RemoteFsEntry {
+  name: string
+  path: string
+  type: 'file' | 'directory'
 }
 
 // Import auth request types for unified auth flow
@@ -555,6 +565,16 @@ export const IPC_CHANNELS = {
 
   // Filesystem search (for @ mention file selection)
   FS_SEARCH: 'fs:search',
+  // Remote SSH helpers (folder preview + file search)
+  SSH_TEST: 'ssh:test',
+  SSH_DETECT_CLAUDE: 'ssh:detectClaude',
+  SSH_LIST_DIR: 'ssh:listDir',
+  SSH_SEARCH: 'ssh:search',
+  SSH_PULL_FILE: 'ssh:pullFile',
+  SSH_GET_SAVED_HOSTS: 'ssh:getSavedHosts',
+  SSH_GET_PASSWORD: 'ssh:getPassword',
+  SSH_SET_PASSWORD: 'ssh:setPassword',
+  SSH_DELETE_PASSWORD: 'ssh:deletePassword',
   // Debug logging from renderer → main log file
   DEBUG_LOG: 'debug:log',
 
@@ -711,6 +731,11 @@ export const IPC_CHANNELS = {
   THEME_BROADCAST_WORKSPACE_THEME: 'theme:broadcastWorkspaceTheme',  // Send workspace theme change to main for broadcast
   THEME_WORKSPACE_THEME_CHANGED: 'theme:workspaceThemeChanged',  // Broadcast: workspace theme changed in another window
 
+  // UI language
+  UI_LANGUAGE_GET: 'uiLanguage:get',
+  UI_LANGUAGE_SET: 'uiLanguage:set',
+  UI_LANGUAGE_CHANGED: 'uiLanguage:changed',  // Broadcast: UI language changed in another window
+
   // Tool icon mappings (for Appearance settings)
   TOOL_ICONS_GET_MAPPINGS: 'toolIcons:getMappings',
 
@@ -828,12 +853,28 @@ export interface ElectronAPI {
 
   // Filesystem search (for @ mention file selection)
   searchFiles(basePath: string, query: string): Promise<FileSearchResult[]>
+
+  // Remote SSH helpers (folder preview + file search + file pull)
+  sshTest(workspaceId: string, remoteSshOverride?: WorkspaceSettings['remoteSsh']): Promise<{ success: boolean; error?: string }>
+  sshDetectClaude(workspaceId: string, remoteSshOverride?: WorkspaceSettings['remoteSsh']): Promise<{ found: boolean; path?: string; version?: string; homeDir?: string; currentDir?: string; error?: string }>
+  sshListDir(workspaceId: string, remoteDir?: string): Promise<RemoteFsEntry[]>
+  sshSearch(workspaceId: string, basePath: string, query: string): Promise<FileSearchResult[]>
+  sshPullFile(workspaceId: string, filePath: string, remoteCwd?: string): Promise<string>
+  sshGetSavedHosts(): Promise<Array<{ alias: string; hostName?: string; port?: number; user?: string; identityFile?: string; proxyJump?: string }>>
+  sshGetPassword(workspaceId: string): Promise<string | null>
+  sshSetPassword(workspaceId: string, password: string): Promise<void>
+  sshDeletePassword(workspaceId: string): Promise<boolean>
   // Debug: send renderer logs to main process log file
   debugLog(...args: unknown[]): void
 
   // Theme
   getSystemTheme(): Promise<boolean>
   onSystemThemeChange(callback: (isDark: boolean) => void): () => void
+
+  // UI language
+  getUiLanguage(): Promise<UiLanguageSetting>
+  setUiLanguage(language: UiLanguageSetting): Promise<void>
+  onUiLanguageChanged(callback: (language: UiLanguageSetting) => void): () => void
 
   // System
   getVersions(): { node: string; chrome: string; electron: string }
@@ -1100,6 +1141,19 @@ export interface WorkspaceSettings {
   /** Default thinking level for new sessions ('off', 'think', 'max'). Defaults to 'think'. */
   thinkingLevel?: ThinkingLevel
   workingDirectory?: string
+  /** Optional remote SSH workspace configuration (experimental). */
+  remoteSsh?: {
+    enabled: boolean
+    host: string
+    rootPath: string
+    port?: number
+    identityFile?: string
+    proxyJump?: string
+    connectTimeout?: number
+    serverAliveInterval?: number
+    strictHostKeyChecking?: 'ask' | 'accept-new' | 'no'
+    args?: string[]
+  }
   /** Whether local (stdio) MCP servers are enabled */
   localMcpEnabled?: boolean
 }

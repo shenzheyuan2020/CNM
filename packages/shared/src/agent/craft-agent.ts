@@ -7,13 +7,22 @@ import { getSystemPrompt, getDateTimeContext, getWorkingDirectoryContext } from 
 import { parseError, type AgentError } from './errors.ts';
 import { runErrorDiagnostics } from './diagnostics.ts';
 import { loadStoredConfig, loadConfigDefaults, getAnthropicBaseUrl, resolveModelId, type Workspace } from '../config/storage.ts';
-import { isLocalMcpEnabled } from '../workspaces/storage.ts';
+import { isLocalMcpEnabled, loadWorkspaceConfig } from '../workspaces/storage.ts';
 import { loadPlanFromPath, type SessionConfig as Session } from '../sessions/storage.ts';
 import { DEFAULT_MODEL, isClaudeModel } from '../config/models.ts';
 import { getCredentialManager } from '../credentials/index.ts';
 import { updatePreferences, loadPreferences, formatPreferencesForPrompt, type UserPreferences } from '../config/preferences.ts';
 import type { FileAttachment } from '../utils/files.ts';
 import { debug } from '../utils/debug.ts';
+import {
+  getActiveRemoteSshConfig,
+  getRemoteSshCacheRoot,
+  resolveRemoteAndLocalPath,
+  sshPullFileToLocal,
+  sshPushLocalFile,
+  buildSshHereDocBashCommand,
+  type ActiveRemoteSshConfig,
+} from './remote-ssh.ts';
 import {
   getSessionPlansDir,
   getLastPlanFilePath,
@@ -40,7 +49,8 @@ import {
 } from './mode-manager.ts';
 import { type PermissionsContext, permissionsConfigCache } from './permissions-config.ts';
 import { getSessionPlansPath, getSessionPath } from '../sessions/storage.ts';
-import { readFileSync } from 'fs';
+import { readFileSync, mkdirSync } from 'fs';
+import { dirname } from 'path';
 import { expandPath } from '../utils/paths.ts';
 import {
   ConfigWatcher,
@@ -406,6 +416,12 @@ export class CraftAgent {
   // This is captured from the first result message and reused for subsequent usage updates
   private cachedContextWindow?: number;
 
+  // Remote SSH workspace configuration (loaded from workspace config.json)
+  private remoteSsh: ActiveRemoteSshConfig | null = null;
+  private remoteSshCacheRoot: string | null = null;
+  // Track tool_use_id -> remote/local file mapping for post-write sync
+  private remoteSshFileMap: Map<string, { remotePath: string; localPath: string }> = new Map();
+
   /**
    * Get the session ID for mode operations.
    * Returns a temp ID if no session is configured (shouldn't happen in practice).
@@ -419,6 +435,32 @@ export class CraftAgent {
    */
   private get workspaceRootPath(): string {
     return this.config.workspace.rootPath;
+  }
+
+  /**
+   * Refresh remote SSH workspace configuration from workspace config.json.
+   * Applies on the next agent turn (query).
+   */
+  private refreshRemoteSshConfig(): void {
+    const wsConfig = loadWorkspaceConfig(this.workspaceRootPath);
+    const active = getActiveRemoteSshConfig(wsConfig?.defaults?.remoteSsh);
+
+    this.remoteSsh = active;
+    this.remoteSshCacheRoot = active ? getRemoteSshCacheRoot(this.workspaceRootPath, active) : null;
+
+    // Ensure cache root exists when enabled (used by tool hooks)
+    if (this.remoteSshCacheRoot) {
+      try {
+        mkdirSync(this.remoteSshCacheRoot, { recursive: true });
+      } catch {
+        // Best effort: tool hooks will surface errors if cache can't be written
+      }
+    }
+
+    // If SSH mode was disabled, clear any pending mappings
+    if (!this.remoteSsh) {
+      this.remoteSshFileMap.clear();
+    }
   }
 
   // Callback for permission requests - set by application to receive permission prompts
@@ -507,6 +549,9 @@ export class CraftAgent {
     if (!this.isHeadless) {
       this.startConfigWatcher();
     }
+
+    // Load remote SSH workspace configuration (if enabled)
+    this.refreshRemoteSshConfig();
   }
 
   /**
@@ -775,6 +820,9 @@ export class CraftAgent {
     try {
       const sessionId = this.config.session?.id || `temp-${Date.now()}`;
 
+      // Refresh workspace-level remote SSH settings (may change via UI mid-session)
+      this.refreshRemoteSshConfig();
+
       // Pin system prompt components on first chat() call for consistency after compaction
       // The SDK's resume mechanism expects system prompt consistency within a session
       const currentPreferencesPrompt = formatPreferencesForPrompt();
@@ -955,9 +1003,58 @@ export class CraftAgent {
                 return { continue: true };
               }
 
+              const originalToolInput =
+                typeof input.tool_input === 'object' && input.tool_input !== null
+                  ? (input.tool_input as Record<string, unknown>)
+                  : {};
+
+              let hookUpdatedInput: Record<string, unknown> | null = null;
+              let hookAdditionalContext: string | undefined;
+
+              const getEffectiveToolInput = (): Record<string, unknown> => hookUpdatedInput ?? originalToolInput;
+              const mergeToolInput = (patch: Record<string, unknown>) => {
+                hookUpdatedInput = { ...(hookUpdatedInput ?? originalToolInput), ...patch };
+              };
+
+              const continueWithUpdates = () => {
+                if (!hookUpdatedInput && !hookAdditionalContext) {
+                  return { continue: true };
+                }
+
+                return {
+                  continue: true,
+                  hookSpecificOutput: {
+                    hookEventName: 'PreToolUse' as const,
+                    ...(hookUpdatedInput ? { updatedInput: hookUpdatedInput } : {}),
+                    ...(hookAdditionalContext ? { additionalContext: hookAdditionalContext } : {}),
+                  },
+                };
+              };
+
               // Get current permission mode (single source of truth)
               const permissionMode = getPermissionMode(sessionId);
               this.onDebug?.(`PreToolUse hook: ${input.tool_name} (permissionMode=${permissionMode})`);
+
+              // Remote SSH workspace (experimental) - used by multiple checks below
+              const activeRemoteSsh = this.remoteSsh;
+
+              // IMPORTANT: Rewrite Bash before permission checks so Safe/Ask mode sees `ssh`
+              // (prevents read-only auto-allow from bypassing SSH restrictions).
+              if (activeRemoteSsh && input.tool_name === 'Bash') {
+                const toolInput = getEffectiveToolInput();
+                const originalCommand = typeof toolInput.command === 'string'
+                  ? toolInput.command
+                  : String((originalToolInput as any)?.command ?? '');
+
+                mergeToolInput({
+                  command: buildSshHereDocBashCommand(
+                    activeRemoteSsh,
+                    originalCommand,
+                    input.tool_use_id,
+                    this.config.session?.workingDirectory
+                  ),
+                });
+              }
 
               // ============================================================
               // PERMISSION MODE HANDLING
@@ -1110,33 +1207,104 @@ export class CraftAgent {
               }
 
               // ============================================================
+              // REMOTE SSH WORKSPACE (experimental)
+              // - Grep/Glob are blocked (use Bash with rg/find)
+              // ============================================================
+              // Block Grep/Glob for remote paths (local absolute paths still allowed)
+              if (activeRemoteSsh && (input.tool_name === 'Grep' || input.tool_name === 'Glob')) {
+                const toolInput = getEffectiveToolInput();
+                const searchPath = typeof toolInput.path === 'string' ? toolInput.path : '.';
+                const mapping = resolveRemoteAndLocalPath(
+                  this.workspaceRootPath,
+                  activeRemoteSsh,
+                  searchPath,
+                  this.config.session?.workingDirectory
+                );
+                if (mapping) {
+                  return {
+                    continue: false,
+                    decision: 'block' as const,
+                    reason: `Remote SSH workspace is enabled. ${input.tool_name} is not supported in SSH mode yet.\n\nUse Bash on the remote instead:\n- Search: rg -n \"pattern\" .\n- List files: find . -maxdepth 4 -type f\n\nWorkspace: ${activeRemoteSsh.host}:${activeRemoteSsh.rootPath}`,
+                  };
+                }
+              }
+
+              // ============================================================
               // PATH EXPANSION: Expand ~ in file paths for SDK file tools
               // Node.js fs doesn't expand ~ so we must do it ourselves
               // ============================================================
               const filePathTools = new Set(['Read', 'Write', 'Edit', 'MultiEdit', 'Glob', 'Grep', 'NotebookEdit']);
               if (filePathTools.has(input.tool_name)) {
-                const toolInput = input.tool_input as Record<string, unknown>;
-                let updatedInput: Record<string, unknown> | null = null;
+                const toolInput = getEffectiveToolInput();
+                let nextInput: Record<string, unknown> | null = null;
 
                 // Expand file_path if present and starts with ~
                 if (typeof toolInput.file_path === 'string' && toolInput.file_path.startsWith('~')) {
                   const expandedPath = expandPath(toolInput.file_path);
                   this.onDebug?.(`Expanding path: ${toolInput.file_path} → ${expandedPath}`);
-                  updatedInput = { ...toolInput, file_path: expandedPath };
+                  nextInput = { ...toolInput, file_path: expandedPath };
                 }
 
                 // Expand notebook_path if present and starts with ~
                 if (typeof toolInput.notebook_path === 'string' && toolInput.notebook_path.startsWith('~')) {
                   const expandedPath = expandPath(toolInput.notebook_path);
                   this.onDebug?.(`Expanding notebook path: ${toolInput.notebook_path} → ${expandedPath}`);
-                  updatedInput = { ...(updatedInput || toolInput), notebook_path: expandedPath };
+                  nextInput = { ...(nextInput || toolInput), notebook_path: expandedPath };
                 }
 
                 // Expand path if present and starts with ~ (for Glob, Grep)
                 if (typeof toolInput.path === 'string' && toolInput.path.startsWith('~')) {
                   const expandedPath = expandPath(toolInput.path);
                   this.onDebug?.(`Expanding search path: ${toolInput.path} → ${expandedPath}`);
-                  updatedInput = { ...(updatedInput || toolInput), path: expandedPath };
+                  nextInput = { ...(nextInput || toolInput), path: expandedPath };
+                }
+
+                // ============================================================
+                // REMOTE SSH FILE MAPPING: Map project file tools to a local cache
+                // and sync contents over SSH.
+                // ============================================================
+                if (activeRemoteSsh) {
+                  const effectiveInput = (nextInput || toolInput) as Record<string, unknown>;
+                  const remoteFileTools = new Set(['Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+
+                  if (remoteFileTools.has(input.tool_name)) {
+                    const pathKey = input.tool_name === 'NotebookEdit' ? 'notebook_path' : 'file_path';
+                    const requestedPath = effectiveInput[pathKey] as string | undefined;
+
+                    if (typeof requestedPath === 'string' && requestedPath.trim().length > 0) {
+                      const mapping = resolveRemoteAndLocalPath(
+                        this.workspaceRootPath,
+                        activeRemoteSsh,
+                        requestedPath,
+                        this.config.session?.workingDirectory
+                      );
+                      if (mapping) {
+                        try {
+                          // Tools that need existing file content must pull before execution.
+                          if (input.tool_name === 'Read' || input.tool_name === 'Edit' || input.tool_name === 'MultiEdit' || input.tool_name === 'NotebookEdit') {
+                            await sshPullFileToLocal(activeRemoteSsh, mapping.remotePath, mapping.localPath);
+                          } else if (input.tool_name === 'Write') {
+                            // Ensure parent directory exists for new files.
+                            mkdirSync(dirname(mapping.localPath), { recursive: true });
+                          }
+                        } catch (error) {
+                          return {
+                            continue: false,
+                            decision: 'block' as const,
+                            reason: `SSH sync failed for "${requestedPath}".\n\n${error instanceof Error ? error.message : String(error)}`,
+                          };
+                        }
+
+                        // Rewrite tool path to local cache path.
+                        nextInput = { ...effectiveInput, [pathKey]: mapping.localPath };
+
+                        // Track for post-tool push back to remote (writes only).
+                        if (input.tool_name === 'Write' || input.tool_name === 'Edit' || input.tool_name === 'MultiEdit' || input.tool_name === 'NotebookEdit') {
+                          this.remoteSshFileMap.set(input.tool_use_id, { remotePath: mapping.remotePath, localPath: mapping.localPath });
+                        }
+                      }
+                    }
+                  }
                 }
 
                 // ============================================================
@@ -1148,8 +1316,9 @@ export class CraftAgent {
                 // ============================================================
                 const configWriteTools = new Set(['Write', 'Edit']);
                 if (configWriteTools.has(input.tool_name)) {
+                  const effectiveInput = (nextInput || toolInput) as Record<string, unknown>;
                   // Resolve the final file path (after any ~ expansion)
-                  const resolvedPath = (updatedInput?.file_path ?? toolInput.file_path) as string | undefined;
+                  const resolvedPath = (effectiveInput.file_path ?? toolInput.file_path) as string | undefined;
 
                   if (resolvedPath) {
                     // Check workspace-scoped configs first, then app-level configs (e.g. tool-icons)
@@ -1161,14 +1330,14 @@ export class CraftAgent {
 
                       if (input.tool_name === 'Write') {
                         // For Write, the full file content is in tool_input.content
-                        contentToValidate = toolInput.content as string;
+                        contentToValidate = effectiveInput.content as string;
                       } else if (input.tool_name === 'Edit') {
                         // For Edit, simulate the replacement on the current file content
                         try {
                           const currentContent = readFileSync(resolvedPath, 'utf-8');
-                          const oldString = toolInput.old_string as string;
-                          const newString = toolInput.new_string as string;
-                          const replaceAll = toolInput.replace_all as boolean | undefined;
+                          const oldString = effectiveInput.old_string as string;
+                          const newString = effectiveInput.new_string as string;
+                          const replaceAll = effectiveInput.replace_all as boolean | undefined;
                           contentToValidate = replaceAll
                             ? currentContent.replaceAll(oldString, newString)
                             : currentContent.replace(oldString, newString);
@@ -1193,15 +1362,9 @@ export class CraftAgent {
                   }
                 }
 
-                // If any path was expanded, return updated input
-                if (updatedInput) {
-                  return {
-                    continue: true,
-                    hookSpecificOutput: {
-                      hookEventName: 'PreToolUse' as const,
-                      updatedInput,
-                    },
-                  };
+                // Apply any accumulated updates (path expansion / SSH mapping)
+                if (nextInput) {
+                  mergeToolInput(nextInput);
                 }
               }
 
@@ -1242,18 +1405,12 @@ export class CraftAgent {
               // Strip _intent and _displayName metadata from MCP tool inputs before forwarding
               // These fields are for UI display only, not for the actual MCP server
               if (!builtInTools.has(input.tool_name)) {
-                const toolInput = input.tool_input as Record<string, unknown>;
+                const toolInput = getEffectiveToolInput();
                 const hasMetadata = '_intent' in toolInput || '_displayName' in toolInput;
 
                 if (hasMetadata) {
                   const { _intent, _displayName, ...cleanInput } = toolInput;
-                  return {
-                    continue: true,
-                    hookSpecificOutput: {
-                      hookEventName: 'PreToolUse' as const,
-                      updatedInput: cleanInput,
-                    },
-                  };
+                  mergeToolInput(cleanInput);
                 }
               }
 
@@ -1308,7 +1465,7 @@ export class CraftAgent {
                 // Check if this tool type is already allowed for this session
                 if (this.alwaysAllowedCommands.has(input.tool_name)) {
                   this.onDebug?.(`Auto-allowing "${input.tool_name}" (previously approved)`);
-                  return { continue: true };
+                  return continueWithUpdates();
                 }
 
                 const result = await requestPermission(
@@ -1346,7 +1503,7 @@ export class CraftAgent {
                   // Check if this tool is already allowed for this session
                   if (this.alwaysAllowedCommands.has(input.tool_name)) {
                     this.onDebug?.(`Auto-allowing "${input.tool_name}" (previously approved)`);
-                    return { continue: true };
+                    return continueWithUpdates();
                   }
 
                   const result = await requestPermission(
@@ -1380,13 +1537,13 @@ export class CraftAgent {
                   // Check if this API endpoint is whitelisted in permissions.json
                   if (isApiEndpointAllowed(method, path, permissionsContext)) {
                     this.onDebug?.(`Auto-allowing API "${apiDescription}" (whitelisted in permissions.json)`);
-                    return { continue: true };
+                    return continueWithUpdates();
                   }
 
                   // Check if this API pattern is already allowed (session whitelist)
                   if (this.alwaysAllowedCommands.has(apiDescription)) {
                     this.onDebug?.(`Auto-allowing API "${apiDescription}" (previously approved)`);
-                    return { continue: true };
+                    return continueWithUpdates();
                   }
 
                   const result = await requestPermission(
@@ -1422,13 +1579,13 @@ export class CraftAgent {
                 const isReadOnly = mergedConfig.readOnlyBashPatterns.some(pattern => pattern.regex.test(commandStr.trim()));
                 if (isReadOnly) {
                   this.onDebug?.(`Auto-allowing read-only command: ${baseCommand}`);
-                  return { continue: true };
+                  return continueWithUpdates();
                 }
 
                 // Check if this base command is already allowed (and not dangerous)
                 if (this.alwaysAllowedCommands.has(baseCommand) && !this.isDangerousCommand(baseCommand)) {
                   this.onDebug?.(`Auto-allowing "${baseCommand}" (previously approved)`);
-                  return { continue: true };
+                  return continueWithUpdates();
                 }
 
                 // For curl/wget, check if the domain is whitelisted
@@ -1436,7 +1593,7 @@ export class CraftAgent {
                   const domain = this.extractDomainFromNetworkCommand(commandStr);
                   if (domain && this.alwaysAllowedDomains.has(domain)) {
                     this.onDebug?.(`Auto-allowing ${baseCommand} to "${domain}" (domain whitelisted)`);
-                    return { continue: true };
+                    return continueWithUpdates();
                   }
                 }
 
@@ -1479,13 +1636,53 @@ export class CraftAgent {
                 }
               }
 
+              return continueWithUpdates();
+            }],
+          }],
+          // ============================================================
+          // REMOTE SSH WRITEBACK
+          // Push local cache file writes back to the remote host after the
+          // SDK file tools (Write/Edit/MultiEdit/NotebookEdit) complete.
+          // ============================================================
+          PostToolUse: [{
+            hooks: [async (input) => {
+              if (input.hook_event_name !== 'PostToolUse') {
+                return { continue: true };
+              }
+
+              const activeRemoteSsh = this.remoteSsh;
+              if (!activeRemoteSsh) {
+                return { continue: true };
+              }
+
+              const mapping = this.remoteSshFileMap.get(input.tool_use_id);
+              if (!mapping) {
+                return { continue: true };
+              }
+
+              try {
+                await sshPushLocalFile(activeRemoteSsh, mapping.localPath, mapping.remotePath);
+                this.remoteSshFileMap.delete(input.tool_use_id);
+                return { continue: true };
+              } catch (error) {
+                this.remoteSshFileMap.delete(input.tool_use_id);
+                return {
+                  continue: false,
+                  decision: 'block' as const,
+                  reason: `SSH sync failed while writing \"${mapping.remotePath}\".\n\n${error instanceof Error ? error.message : String(error)}`,
+                };
+              }
+            }],
+          }],
+          PostToolUseFailure: [{
+            hooks: [async (input) => {
+              if (input.hook_event_name !== 'PostToolUseFailure') {
+                return { continue: true };
+              }
+              this.remoteSshFileMap.delete(input.tool_use_id);
               return { continue: true };
             }],
           }],
-          // NOTE: PostToolUse hook was removed because updatedMCPToolOutput is not a valid SDK output field.
-          // For API tools (api_*), summarization happens in api-tools.ts.
-          // For external MCP servers (stdio/HTTP), we cannot modify their output - they're responsible
-          // for their own size management via pagination or filtering.
 
           // ═══════════════════════════════════════════════════════════════════════════
           // SUBAGENT HOOKS: Logging only - parent tracking uses SDK's parent_tool_use_id
@@ -2185,6 +2382,26 @@ export class CraftAgent {
   }
 
   /**
+   * Format remote workspace context for prompt injection.
+   * Only included when SSH mode is enabled for the workspace.
+   */
+  private formatRemoteWorkspaceContext(): string | null {
+    if (!this.remoteSsh || !this.remoteSshCacheRoot) {
+      return null;
+    }
+
+    const lines: string[] = [
+      'provider: ssh',
+      `host: ${this.remoteSsh.host}`,
+      `rootPath: ${this.remoteSsh.rootPath}`,
+      `cacheRoot: ${this.remoteSshCacheRoot}`,
+      'limitations: Grep/Glob tools are disabled in SSH mode; use Bash with `rg` and `find`.',
+    ];
+
+    return `<remote_workspace>\n${lines.join('\n')}\n</remote_workspace>`;
+  }
+
+  /**
    * Build recovery context from previous messages when SDK resume fails.
    * Called when we detect an empty response during resume - we need to inject
    * the previous conversation context so the agent can continue naturally.
@@ -2252,6 +2469,12 @@ Please continue the conversation naturally from where we left off.
       parts.push(workingDirContext);
     }
 
+    // Add remote workspace context (SSH mode)
+    const remoteWorkspaceContext = this.formatRemoteWorkspaceContext();
+    if (remoteWorkspaceContext) {
+      parts.push(remoteWorkspaceContext);
+    }
+
     // Add file attachments with stored path info (agent uses Read tool to access content)
     // Text files are NOT embedded inline to prevent context overflow from large files
     if (attachments) {
@@ -2307,6 +2530,12 @@ Please continue the conversation naturally from where we left off.
     const workingDirContextSdk = getWorkingDirectoryContext(effectiveWorkingDirSdk, isSessionRootSdk, this.config.session?.sdkCwd);
     if (workingDirContextSdk) {
       contentBlocks.push({ type: 'text', text: workingDirContextSdk });
+    }
+
+    // Add remote workspace context (SSH mode)
+    const remoteWorkspaceContext = this.formatRemoteWorkspaceContext();
+    if (remoteWorkspaceContext) {
+      contentBlocks.push({ type: 'text', text: remoteWorkspaceContext });
     }
 
     // Add attachments - images/PDFs are uploaded inline, text files are path-only

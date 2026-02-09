@@ -1,7 +1,7 @@
 import { app, ipcMain, nativeTheme, nativeImage, dialog, shell, BrowserWindow } from 'electron'
 import { readFile, readdir, stat, realpath, mkdir, writeFile, unlink, rm } from 'fs/promises'
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
-import { normalize, isAbsolute, join, basename, dirname, resolve, relative, sep } from 'path'
+import { normalize, isAbsolute, join, basename, dirname, resolve, relative, sep, posix } from 'path'
 import { homedir, tmpdir } from 'os'
 import { randomUUID } from 'crypto'
 import { execSync } from 'child_process'
@@ -9,7 +9,7 @@ import { SessionManager } from './sessions'
 import { ipcLog, windowLog, searchLog } from './logger'
 import { WindowManager } from './window-manager'
 import { registerOnboardingHandlers } from './onboarding'
-import { IPC_CHANNELS, type FileAttachment, type StoredAttachment, type AuthType, type ApiSetupInfo, type SendMessageOptions } from '../shared/types'
+import { IPC_CHANNELS, type FileAttachment, type StoredAttachment, type AuthType, type ApiSetupInfo, type SendMessageOptions, type UiLanguageSetting } from '../shared/types'
 import { readFileAttachment, perf, validateImageForClaudeAPI, IMAGE_LIMITS } from '@craft-agent/shared/utils'
 import { getAuthType, setAuthType, getPreferencesPath, getCustomModel, setCustomModel, getModel, setModel, getSessionDraft, setSessionDraft, deleteSessionDraft, getAllSessionDrafts, getWorkspaceByNameOrId, addWorkspace, setActiveWorkspace, getAnthropicBaseUrl, setAnthropicBaseUrl, loadStoredConfig, saveConfig, resolveModelId, type Workspace, SUMMARIZATION_MODEL } from '@craft-agent/shared/config'
 import { getSessionAttachmentsPath, validateSessionId } from '@craft-agent/shared/sessions'
@@ -420,7 +420,11 @@ export function registerIpcHandlers(sessionManager: SessionManager, windowManage
       return content
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error'
-      ipcLog.error('readFile error:', message)
+      // Don't log ENOENT errors for optional files (e.g., user locale overrides)
+      const isNotFound = message.includes('ENOENT')
+      if (!isNotFound) {
+        ipcLog.error('readFile error:', message)
+      }
       throw new Error(`Failed to read file: ${message}`)
     }
   })
@@ -954,6 +958,250 @@ export function registerIpcHandlers(sessionManager: SessionManager, windowManage
     }
   })
 
+  // ============================================================
+  // Remote SSH helpers (folder preview + file search + file pull)
+  // ============================================================
+
+  function quotePosixSingle(value: string): string {
+    // Wrap in single quotes and escape existing single quotes: ' -> '"'"'
+    return `'${value.replace(/'/g, `'\"'\"'`)}'`
+  }
+
+  function isPosixAbsolutePath(p: string): boolean {
+    return p.startsWith('/')
+  }
+
+  function toPosixPath(p: string): string {
+    return p.replace(/\\/g, '/')
+  }
+
+  function trimLeadingDotSlash(p: string): string {
+    return p.replace(/^[.][\\/]/, '')
+  }
+
+  function resolveRemotePath(rootPath: string, inputPath?: string): string {
+    const root = toPosixPath(rootPath).replace(/\/+$/, '') || '/'
+    const trimmed = inputPath?.trim()
+    if (!trimmed || trimmed === '.') return root
+
+    const clean = toPosixPath(trimLeadingDotSlash(trimmed))
+    if (isPosixAbsolutePath(clean)) {
+      return posix.normalize(clean)
+    }
+
+    return posix.normalize(posix.join(root, clean))
+  }
+
+  async function getActiveSshForWorkspace(workspaceId: string) {
+    const workspace = getWorkspaceOrThrow(workspaceId)
+    const { loadWorkspaceConfig } = await import('@craft-agent/shared/workspaces')
+    const config = loadWorkspaceConfig(workspace.rootPath)
+    const { getActiveRemoteSshConfig } = await import('@craft-agent/shared/agent')
+    const active = getActiveRemoteSshConfig(config?.defaults?.remoteSsh)
+    if (!active) {
+      throw new Error('Remote SSH is not enabled or is missing host/rootPath. Configure it in Workspace Settings.')
+    }
+    return { workspace, active }
+  }
+
+  ipcMain.handle(IPC_CHANNELS.SSH_TEST, async (_event, workspaceId: string, remoteSshOverride?: import('../shared/types').WorkspaceSettings['remoteSsh']) => {
+    try {
+      const { sshExec, getActiveRemoteSshConfig, startMasterConnection } = await import('@craft-agent/shared/agent')
+
+      // Prefer testing the draft config passed from the dialog (doesn't require saving).
+      // Fall back to workspace config if no override was provided.
+      const overrideActive = remoteSshOverride && typeof remoteSshOverride === 'object'
+        ? getActiveRemoteSshConfig({ ...(remoteSshOverride as any), enabled: true })
+        : null
+
+      const active = overrideActive ?? (await getActiveSshForWorkspace(workspaceId)).active
+
+      // Try to get password from credential store if available
+      let password: string | undefined
+      try {
+        const credentialManager = getCredentialManager()
+        password = await credentialManager.getSshPassword(workspaceId) ?? undefined
+      } catch {
+        // Ignore - will use key-based auth
+      }
+
+      // Start a persistent master connection first
+      const masterResult = await startMasterConnection(active, password)
+      if (!masterResult.success) {
+        return { success: false, error: masterResult.error || 'Failed to establish SSH connection' }
+      }
+
+      // Now test the connection using the master
+      const cmd = `cd ${quotePosixSingle(active.rootPath)} && pwd && echo __CRAFT_SSH_OK__`
+      const result = await sshExec(active, cmd)
+      if (result.exitCode !== 0) {
+        return { success: false, error: result.stderr.trim() || `ssh exited with code ${result.exitCode}` }
+      }
+      if (!result.stdout.includes('__CRAFT_SSH_OK__')) {
+        return { success: false, error: 'SSH command did not return expected output.' }
+      }
+      return { success: true }
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+
+  // Detect Claude CLI on remote machine
+  ipcMain.handle(IPC_CHANNELS.SSH_DETECT_CLAUDE, async (_event, workspaceId: string, remoteSshOverride?: import('../shared/types').WorkspaceSettings['remoteSsh']) => {
+    try {
+      const { detectRemoteEnvironment } = await import('./remote-session')
+      const { getActiveRemoteSshConfig } = await import('@craft-agent/shared/agent')
+
+      // Use override config if provided, otherwise get from workspace
+      const overrideActive = remoteSshOverride && typeof remoteSshOverride === 'object'
+        ? getActiveRemoteSshConfig({ ...(remoteSshOverride as any), enabled: true })
+        : null
+
+      const sshConfig = overrideActive ?? (await getActiveSshForWorkspace(workspaceId)).active
+
+      // Try to get password from credential store
+      let password: string | undefined
+      try {
+        const credentialManager = getCredentialManager()
+        password = await credentialManager.getSshPassword(workspaceId) ?? undefined
+      } catch {
+        // Ignore - will use key-based auth
+      }
+
+      const result = await detectRemoteEnvironment(sshConfig, password)
+      return {
+        found: !!result.claudePath,
+        path: result.claudePath,
+        version: result.claudeVersion,
+        homeDir: result.homeDir,
+        currentDir: result.currentDir,
+        error: result.error
+      }
+    } catch (error) {
+      return { found: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+
+  ipcMain.handle(IPC_CHANNELS.SSH_LIST_DIR, async (_event, workspaceId: string, remoteDir?: string) => {
+    const { active } = await getActiveSshForWorkspace(workspaceId)
+    const dirPath = resolveRemotePath(active.rootPath, remoteDir)
+    const cmd = `ls -1Ap ${quotePosixSingle(dirPath)}`
+    const { sshExec } = await import('@craft-agent/shared/agent')
+    const result = await sshExec(active, cmd)
+    if (result.exitCode !== 0) {
+      throw new Error(result.stderr.trim() || `ssh ls failed (exit ${result.exitCode})`)
+    }
+
+    const entries = result.stdout
+      .split(/\r?\n/)
+      .map(l => l.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const isDir = line.endsWith('/')
+        const name = isDir ? line.slice(0, -1) : line
+        const fullPath = posix.join(dirPath, name)
+        return { name, path: fullPath, type: isDir ? 'directory' as const : 'file' as const }
+      })
+      .sort((a, b) => {
+        if (a.type !== b.type) return a.type === 'directory' ? -1 : 1
+        return a.name.localeCompare(b.name)
+      })
+
+    return entries
+  })
+
+  ipcMain.handle(IPC_CHANNELS.SSH_SEARCH, async (_event, workspaceId: string, basePath: string, query: string) => {
+    const MAX_RESULTS_PER_TYPE = 80
+    const MAX_DEPTH = 6
+    const trimmedQuery = query.trim().slice(0, 128)
+    if (!trimmedQuery) return []
+
+    const { active } = await getActiveSshForWorkspace(workspaceId)
+    const baseRemote = resolveRemotePath(active.rootPath, basePath)
+
+    const SKIP_DIRS = [
+      'node_modules', '.git', '.svn', '.hg', 'dist', 'build',
+      '.next', '.nuxt', '.cache', '__pycache__', 'vendor',
+      '.idea', '.vscode', 'coverage', '.nyc_output', '.turbo', 'out',
+    ]
+
+    const pruneExpr = [
+      // Hidden dirs/files
+      `-path '*/.*' -prune`,
+      ...SKIP_DIRS.map((d) => `-path '*/${d}' -prune`),
+    ].join(' -o ')
+
+    const pattern = quotePosixSingle(`*${trimmedQuery}*`)
+
+    const dirCmd = `cd ${quotePosixSingle(baseRemote)} && find . -maxdepth ${MAX_DEPTH} -mindepth 1 ${pruneExpr} -o -type d -iname ${pattern} -print | head -n ${MAX_RESULTS_PER_TYPE}`
+    const fileCmd = `cd ${quotePosixSingle(baseRemote)} && find . -maxdepth ${MAX_DEPTH} -mindepth 1 ${pruneExpr} -o -type f -iname ${pattern} -print | head -n ${MAX_RESULTS_PER_TYPE}`
+
+    const { sshExec } = await import('@craft-agent/shared/agent')
+    const [dirResult, fileResult] = await Promise.all([sshExec(active, dirCmd), sshExec(active, fileCmd)])
+
+    const parse = (stdout: string, type: 'file' | 'directory') => stdout
+      .split(/\r?\n/)
+      .map(l => l.trim())
+      .filter(Boolean)
+      .map((raw) => {
+        const relativePath = raw.replace(/^[.][\\/]/, '')
+        const name = relativePath.split('/').pop() || relativePath
+        return {
+          name,
+          path: posix.join(baseRemote, relativePath),
+          type,
+          relativePath,
+        }
+      })
+
+    const dirs = dirResult.exitCode === 0 ? parse(dirResult.stdout, 'directory') : []
+    const files = fileResult.exitCode === 0 ? parse(fileResult.stdout, 'file') : []
+
+    const results = [...dirs, ...files]
+    // Sort: directories first, then name length (shorter = better match)
+    results.sort((a, b) => {
+      if (a.type !== b.type) return a.type === 'directory' ? -1 : 1
+      return a.name.length - b.name.length
+    })
+
+    return results.slice(0, MAX_RESULTS_PER_TYPE * 2)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.SSH_PULL_FILE, async (_event, workspaceId: string, filePath: string, remoteCwd?: string) => {
+    const { workspace, active } = await getActiveSshForWorkspace(workspaceId)
+    const { resolveRemoteAndLocalPath, sshPullFileToLocal } = await import('@craft-agent/shared/agent')
+    const mapping = resolveRemoteAndLocalPath(workspace.rootPath, active, filePath, remoteCwd)
+    if (!mapping) {
+      throw new Error(`Cannot resolve remote path: ${filePath}`)
+    }
+    await sshPullFileToLocal(active, mapping.remotePath, mapping.localPath)
+    return mapping.localPath
+  })
+
+  // Get saved SSH hosts from ~/.ssh/config
+  ipcMain.handle(IPC_CHANNELS.SSH_GET_SAVED_HOSTS, async () => {
+    const { parseSshConfig } = await import('@craft-agent/shared/agent')
+    return parseSshConfig()
+  })
+
+  // Get SSH password for a workspace
+  ipcMain.handle(IPC_CHANNELS.SSH_GET_PASSWORD, async (_event, workspaceId: string) => {
+    const { getCredentialManager } = await import('@craft-agent/shared/credentials')
+    return getCredentialManager().getSshPassword(workspaceId)
+  })
+
+  // Set SSH password for a workspace
+  ipcMain.handle(IPC_CHANNELS.SSH_SET_PASSWORD, async (_event, workspaceId: string, password: string) => {
+    const { getCredentialManager } = await import('@craft-agent/shared/credentials')
+    await getCredentialManager().setSshPassword(workspaceId, password)
+  })
+
+  // Delete SSH password for a workspace
+  ipcMain.handle(IPC_CHANNELS.SSH_DELETE_PASSWORD, async (_event, workspaceId: string) => {
+    const { getCredentialManager } = await import('@craft-agent/shared/credentials')
+    return getCredentialManager().deleteSshPassword(workspaceId)
+  })
+
   // Auto-update handlers
   // Manual check from UI - don't auto-download (user might be on metered connection)
   ipcMain.handle(IPC_CHANNELS.UPDATE_CHECK, async () => {
@@ -1474,17 +1722,18 @@ export function registerIpcHandlers(sessionManager: SessionManager, windowManage
       cyclablePermissionModes: config?.defaults?.cyclablePermissionModes,
       thinkingLevel: config?.defaults?.thinkingLevel,
       workingDirectory: config?.defaults?.workingDirectory,
+      remoteSsh: config?.defaults?.remoteSsh,
       localMcpEnabled: config?.localMcpServers?.enabled ?? true,
     }
   })
 
   // Update a workspace setting
-  // Valid keys: 'name', 'model', 'enabledSourceSlugs', 'permissionMode', 'cyclablePermissionModes', 'thinkingLevel', 'workingDirectory', 'localMcpEnabled'
+  // Valid keys: 'name', 'model', 'enabledSourceSlugs', 'permissionMode', 'cyclablePermissionModes', 'thinkingLevel', 'workingDirectory', 'remoteSsh', 'localMcpEnabled'
   ipcMain.handle(IPC_CHANNELS.WORKSPACE_SETTINGS_UPDATE, async (_event, workspaceId: string, key: string, value: unknown) => {
     const workspace = getWorkspaceOrThrow(workspaceId)
 
     // Validate key is a known workspace setting
-    const validKeys = ['name', 'model', 'enabledSourceSlugs', 'permissionMode', 'cyclablePermissionModes', 'thinkingLevel', 'workingDirectory', 'localMcpEnabled']
+    const validKeys = ['name', 'model', 'enabledSourceSlugs', 'permissionMode', 'cyclablePermissionModes', 'thinkingLevel', 'workingDirectory', 'remoteSsh', 'localMcpEnabled']
     if (!validKeys.includes(key)) {
       throw new Error(`Invalid workspace setting key: ${key}. Valid keys: ${validKeys.join(', ')}`)
     }
@@ -2433,6 +2682,36 @@ export function registerIpcHandlers(sessionManager: SessionManager, windowManage
 
   // Tool icon mappings — loads tool-icons.json and resolves each entry's icon to a data URL
   // for display in the Appearance settings page
+  // ============================================================
+  // UI Language (app-level)
+  // ============================================================
+
+  ipcMain.handle(IPC_CHANNELS.UI_LANGUAGE_GET, async () => {
+    const { getUiLanguage } = await import('@craft-agent/shared/config/storage')
+    return getUiLanguage()
+  })
+
+  ipcMain.handle(IPC_CHANNELS.UI_LANGUAGE_SET, async (event, language: UiLanguageSetting) => {
+    // Runtime guard (even though renderer is type-safe)
+    if (language !== 'system' && language !== 'en' && language !== 'zh-CN') {
+      throw new Error(`Invalid UI language: ${String(language)}`)
+    }
+
+    const { setUiLanguage } = await import('@craft-agent/shared/config/storage')
+    setUiLanguage(language)
+
+    // Broadcast to all windows except the sender (cross-window sync)
+    const senderId = event.sender.id
+    for (const managed of windowManager.getAllWindows()) {
+      if (!managed.window.isDestroyed() &&
+          !managed.window.webContents.isDestroyed() &&
+          managed.window.webContents.mainFrame &&
+          managed.window.webContents.id !== senderId) {
+        managed.window.webContents.send(IPC_CHANNELS.UI_LANGUAGE_CHANGED, language)
+      }
+    }
+  })
+
   ipcMain.handle(IPC_CHANNELS.TOOL_ICONS_GET_MAPPINGS, async () => {
     const { getToolIconsDir } = await import('@craft-agent/shared/config/storage')
     const { loadToolIconConfig } = await import('@craft-agent/shared/utils/cli-icon-resolver')

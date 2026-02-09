@@ -15,6 +15,7 @@ import * as Icons from "lucide-react"
 import { CraftAgentsSymbol } from "./icons/CraftAgentsSymbol"
 import { SquarePenRounded } from "./icons/SquarePenRounded"
 import { TopBarButton } from "./ui/TopBarButton"
+import { useI18n } from "@/context/I18nContext"
 import {
   EDIT_MENU,
   VIEW_MENU,
@@ -54,13 +55,73 @@ function getIcon(name: string): React.ComponentType<{ className?: string }> | nu
   return IconComponent ?? null
 }
 
+function getMenuSectionLabel(section: MenuSection, t: (key: string) => string): string {
+  switch (section.id) {
+    case 'edit':
+      return t('appMenu.section.edit')
+    case 'view':
+      return t('appMenu.section.view')
+    case 'window':
+      return t('appMenu.section.window')
+    default:
+      return section.label
+  }
+}
+
+function getMenuItemLabel(item: MenuItem, t: (key: string) => string): string {
+  if (item.type === 'separator') return ''
+
+  if (item.type === 'role') {
+    switch (item.role) {
+      case 'undo':
+        return t('appMenu.item.undo')
+      case 'redo':
+        return t('appMenu.item.redo')
+      case 'cut':
+        return t('appMenu.item.cut')
+      case 'copy':
+        return t('appMenu.item.copy')
+      case 'paste':
+        return t('appMenu.item.paste')
+      case 'selectAll':
+        return t('appMenu.item.selectAll')
+      case 'zoomIn':
+        return t('appMenu.item.zoomIn')
+      case 'zoomOut':
+        return t('appMenu.item.zoomOut')
+      case 'resetZoom':
+        return t('appMenu.item.resetZoom')
+      case 'minimize':
+        return t('appMenu.item.minimize')
+      case 'zoom':
+        return t('appMenu.item.maximize')
+      default:
+        return item.label
+    }
+  }
+
+  if (item.type === 'action') {
+    switch (item.id) {
+      case 'toggleFocusMode':
+        return t('appMenu.item.toggleFocusMode')
+      case 'toggleSidebar':
+        return t('appMenu.item.toggleSidebar')
+      default:
+        return item.label
+    }
+  }
+
+  return item.label
+}
+
 /**
  * Renders a single menu item from the schema
  */
 function renderMenuItem(
   item: MenuItem,
   index: number,
-  actionHandlers: MenuActionHandlers
+  actionHandlers: MenuActionHandlers,
+  t: (key: string) => string,
 ): React.ReactNode {
   if (item.type === 'separator') {
     return <StyledDropdownMenuSeparator key={`sep-${index}`} />
@@ -68,6 +129,7 @@ function renderMenuItem(
 
   const Icon = getIcon(item.icon)
   const shortcut = getShortcutDisplay(item, isMac)
+  const label = getMenuItemLabel(item, t)
 
   if (item.type === 'role') {
     const handler = roleHandlers[item.role]
@@ -78,7 +140,7 @@ function renderMenuItem(
     return (
       <StyledDropdownMenuItem key={item.role} onClick={safeHandler}>
         {Icon && <Icon className="h-3.5 w-3.5" />}
-        {item.label}
+        {label}
         {shortcut && <DropdownMenuShortcut className="pl-6">{shortcut}</DropdownMenuShortcut>}
       </StyledDropdownMenuItem>
     )
@@ -94,7 +156,7 @@ function renderMenuItem(
     return (
       <StyledDropdownMenuItem key={item.id} onClick={handler}>
         {Icon && <Icon className="h-3.5 w-3.5" />}
-        {item.label}
+        {label}
         {shortcut && <DropdownMenuShortcut className="pl-6">{shortcut}</DropdownMenuShortcut>}
       </StyledDropdownMenuItem>
     )
@@ -108,17 +170,18 @@ function renderMenuItem(
  */
 function renderMenuSection(
   section: MenuSection,
-  actionHandlers: MenuActionHandlers
+  actionHandlers: MenuActionHandlers,
+  t: (key: string) => string,
 ): React.ReactNode {
   const Icon = getIcon(section.icon)
   return (
     <DropdownMenuSub key={section.id}>
       <StyledDropdownMenuSubTrigger>
         {Icon && <Icon className="h-3.5 w-3.5" />}
-        {section.label}
+        {getMenuSectionLabel(section, t)}
       </StyledDropdownMenuSubTrigger>
       <StyledDropdownMenuSubContent>
-        {section.items.map((item, index) => renderMenuItem(item, index, actionHandlers))}
+        {section.items.map((item, index) => renderMenuItem(item, index, actionHandlers, t))}
       </StyledDropdownMenuSubContent>
     </DropdownMenuSub>
   )
@@ -170,6 +233,7 @@ export function AppMenu({
   onToggleSidebar,
   onToggleFocusMode,
 }: AppMenuProps) {
+  const { t } = useI18n()
   const [isDebugMode, setIsDebugMode] = useState(false)
   const modKey = isMac ? '⌘' : 'Ctrl+'
 
@@ -196,13 +260,13 @@ export function AppMenu({
           {/* File actions at root level */}
           <StyledDropdownMenuItem onClick={onNewChat}>
             <SquarePenRounded className="h-3.5 w-3.5" />
-            New Chat
+            {t('appMenu.newChat')}
             <DropdownMenuShortcut className="pl-6">{modKey}N</DropdownMenuShortcut>
           </StyledDropdownMenuItem>
           {onNewWindow && (
             <StyledDropdownMenuItem onClick={onNewWindow}>
               <Icons.AppWindow className="h-3.5 w-3.5" />
-              New Window
+              {t('appMenu.newWindow')}
               <DropdownMenuShortcut className="pl-6">{modKey}⇧N</DropdownMenuShortcut>
             </StyledDropdownMenuItem>
           )}
@@ -210,9 +274,9 @@ export function AppMenu({
           <StyledDropdownMenuSeparator />
 
           {/* Edit, View, Window submenus from shared schema */}
-          {renderMenuSection(EDIT_MENU, actionHandlers)}
-          {renderMenuSection(VIEW_MENU, actionHandlers)}
-          {renderMenuSection(WINDOW_MENU, actionHandlers)}
+          {renderMenuSection(EDIT_MENU, actionHandlers, t)}
+          {renderMenuSection(VIEW_MENU, actionHandlers, t)}
+          {renderMenuSection(WINDOW_MENU, actionHandlers, t)}
 
           <StyledDropdownMenuSeparator />
 
@@ -220,13 +284,13 @@ export function AppMenu({
           <DropdownMenuSub>
             <StyledDropdownMenuSubTrigger>
               <Icons.Settings className="h-3.5 w-3.5" />
-              Settings
+              {t('appMenu.settings')}
             </StyledDropdownMenuSubTrigger>
             <StyledDropdownMenuSubContent>
               {/* Main settings entry with keyboard shortcut */}
               <StyledDropdownMenuItem onClick={onOpenSettings}>
                 <Icons.Settings className="h-3.5 w-3.5" />
-                Settings...
+                {t('appMenu.settings.open')}
                 <DropdownMenuShortcut className="pl-6">{modKey},</DropdownMenuShortcut>
               </StyledDropdownMenuItem>
               <StyledDropdownMenuSeparator />
@@ -239,7 +303,7 @@ export function AppMenu({
                     onClick={() => onOpenSettingsSubpage(item.id)}
                   >
                     <Icon className="h-3.5 w-3.5" />
-                    {item.label}
+                    {t(`settings.nav.${item.id}.label`)}
                   </StyledDropdownMenuItem>
                 )
               })}
@@ -250,17 +314,17 @@ export function AppMenu({
           <DropdownMenuSub>
             <StyledDropdownMenuSubTrigger>
               <Icons.HelpCircle className="h-3.5 w-3.5" />
-              Help
+              {t('appMenu.help')}
             </StyledDropdownMenuSubTrigger>
             <StyledDropdownMenuSubContent>
               <StyledDropdownMenuItem onClick={() => window.electronAPI.openUrl('https://agents.craft.do/docs')}>
                 <Icons.HelpCircle className="h-3.5 w-3.5" />
-                Help & Documentation
+                {t('appMenu.help.docs')}
                 <Icons.ExternalLink className="h-3 w-3 ml-auto text-muted-foreground" />
               </StyledDropdownMenuItem>
               <StyledDropdownMenuItem onClick={onOpenKeyboardShortcuts}>
                 <Icons.Keyboard className="h-3.5 w-3.5" />
-                Keyboard Shortcuts
+                {t('appMenu.help.keyboardShortcuts')}
                 <DropdownMenuShortcut className="pl-6">{modKey}/</DropdownMenuShortcut>
               </StyledDropdownMenuItem>
             </StyledDropdownMenuSubContent>
@@ -299,7 +363,7 @@ export function AppMenu({
           {/* Quit */}
           <StyledDropdownMenuItem onClick={() => window.electronAPI.menuQuit()}>
             <Icons.LogOut className="h-3.5 w-3.5" />
-            Quit Craft Agents
+            {t('appMenu.quit')}
             <DropdownMenuShortcut className="pl-6">{modKey}Q</DropdownMenuShortcut>
           </StyledDropdownMenuItem>
         </StyledDropdownMenuContent>
@@ -312,7 +376,7 @@ export function AppMenu({
       <TopBarButton
         onClick={onBack}
         disabled={!canGoBack}
-        aria-label="Go back"
+        aria-label={t('appMenu.nav.goBack')}
       >
         <Icons.ChevronLeft className="h-[22px] w-[22px] text-foreground/70" strokeWidth={1.5} />
       </TopBarButton>
@@ -321,7 +385,7 @@ export function AppMenu({
       <TopBarButton
         onClick={onForward}
         disabled={!canGoForward}
-        aria-label="Go forward"
+        aria-label={t('appMenu.nav.goForward')}
       >
         <Icons.ChevronRight className="h-[22px] w-[22px] text-foreground/70" strokeWidth={1.5} />
       </TopBarButton>

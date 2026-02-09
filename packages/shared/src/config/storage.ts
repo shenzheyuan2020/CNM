@@ -16,6 +16,7 @@ import type { StoredAttachment, StoredMessage } from '@craft-agent/core/types';
 import type { Plan } from '../agent/plan-types.ts';
 import type { PermissionMode } from '../agent/mode-manager.ts';
 import { BUNDLED_CONFIG_DEFAULTS, type ConfigDefaults } from './config-defaults-schema.ts';
+import type { UiLanguageSetting } from './types.ts';
 
 // Re-export CONFIG_DIR for convenience (centralized in paths.ts)
 export { CONFIG_DIR } from './paths.ts';
@@ -44,6 +45,7 @@ export interface StoredConfig {
   notificationsEnabled?: boolean;  // Desktop notifications for task completion (default: true)
   // Appearance
   colorTheme?: string;  // ID of selected preset theme (e.g., 'dracula', 'nord'). Default: 'default'
+  uiLanguage?: UiLanguageSetting;  // UI language (default: 'system')
   // Auto-update
   dismissedUpdateVersion?: string;  // Version that user dismissed (skip notifications for this version)
   // Input settings
@@ -1094,6 +1096,44 @@ export function setColorTheme(themeId: string): void {
   const config = loadStoredConfig();
   if (!config) return;
   config.colorTheme = themeId;
+  saveConfig(config);
+}
+
+// ============================================
+// UI Language (stored in config)
+// ============================================
+
+const UI_LANGUAGE_SETTING_VALUES = new Set<UiLanguageSetting>(['system', 'en', 'zh-CN']);
+
+function isUiLanguageSetting(value: unknown): value is UiLanguageSetting {
+  return typeof value === 'string' && UI_LANGUAGE_SETTING_VALUES.has(value as UiLanguageSetting);
+}
+
+/**
+ * Get the UI language setting.
+ * Defaults to 'system' when not set or invalid.
+ */
+export function getUiLanguage(): UiLanguageSetting {
+  const config = loadStoredConfig();
+  if (isUiLanguageSetting(config?.uiLanguage)) {
+    return config.uiLanguage;
+  }
+  return 'system';
+}
+
+/**
+ * Set the UI language setting.
+ * Persists to config.json. 'system' is stored by removing the key.
+ */
+export function setUiLanguage(language: UiLanguageSetting): void {
+  const config = loadStoredConfig();
+  if (!config) return;
+
+  if (language === 'system') {
+    delete config.uiLanguage;
+  } else {
+    config.uiLanguage = language;
+  }
   saveConfig(config);
 }
 

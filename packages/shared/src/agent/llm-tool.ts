@@ -580,10 +580,15 @@ For large files (>2000 lines), use {path, startLine, endLine} to select a portio
 
       const baseUrl = getAnthropicBaseUrl();
 
-      // Build client with API key (OAuth-only case already handled above with clear error)
+      // Auth strategy:
+      // - Custom base URL: use Bearer token (OpenRouter, Vercel AI Gateway, Ollama, etc.)
+      // - Anthropic direct: use x-api-key
       const client = new Anthropic({
-        apiKey: apiKey!,
         ...(baseUrl ? { baseURL: baseUrl } : {}),
+        ...(baseUrl
+          ? { authToken: apiKey!, apiKey: null }
+          : { apiKey: apiKey!, authToken: null }
+        ),
       });
 
       // ========================================

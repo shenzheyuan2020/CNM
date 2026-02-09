@@ -16,7 +16,10 @@ import { Input } from '../ui/input'
 import { Textarea } from '../ui/textarea'
 import { HorizontalResizeHandle } from '../ui/horizontal-resize-handle'
 import { SessionFilesSection } from './SessionFilesSection'
+import { RemoteWorkspaceFilesSection } from './RemoteWorkspaceFilesSection'
 import * as storage from '@/lib/local-storage'
+import { cn } from '@/lib/utils'
+import type { RemoteSshSettings } from '@/components/ui/remote-ssh-dialog'
 
 export interface SessionMetadataPanelProps {
   sessionId?: string
@@ -85,6 +88,46 @@ export function SessionMetadataPanel({ sessionId, closeButton }: SessionMetadata
 
   // Get session data
   const session = useSessionData(sessionId || '')
+
+  // Workspace-level Remote SSH config (used for remote file preview).
+  const [remoteSsh, setRemoteSsh] = useState<RemoteSshSettings | null>(null)
+  const [sshRefreshKey, setSshRefreshKey] = useState(0)
+
+  // Refresh SSH settings periodically or when triggered
+  const refreshSshSettings = useCallback(async () => {
+    if (!session?.workspaceId || !window.electronAPI?.getWorkspaceSettings) {
+      setRemoteSsh(null)
+      return
+    }
+    try {
+      const settings = await window.electronAPI.getWorkspaceSettings(session.workspaceId)
+      setRemoteSsh(settings?.remoteSsh ?? null)
+    } catch {
+      setRemoteSsh(null)
+    }
+  }, [session?.workspaceId])
+
+  useEffect(() => {
+    void refreshSshSettings()
+  }, [refreshSshSettings, sshRefreshKey])
+
+  // Listen for workspace settings changes via focus event (when user returns from settings)
+  useEffect(() => {
+    const handleFocus = () => {
+      // Trigger refresh when window regains focus
+      setSshRefreshKey(k => k + 1)
+    }
+    window.addEventListener('focus', handleFocus)
+    return () => window.removeEventListener('focus', handleFocus)
+  }, [])
+
+  const remoteSshEnabled = !!(remoteSsh?.enabled && remoteSsh.host && remoteSsh.rootPath)
+  const [filesView, setFilesView] = useState<'session' | 'remote'>('session')
+  useEffect(() => {
+    if (!remoteSshEnabled && filesView === 'remote') {
+      setFilesView('session')
+    }
+  }, [remoteSshEnabled, filesView])
 
   // Initialize name from session
   useEffect(() => {
@@ -230,7 +273,50 @@ export function SessionMetadataPanel({ sessionId, closeButton }: SessionMetadata
 
       {/* Files section - takes remaining space */}
       <div className="flex-1 min-h-0 overflow-hidden">
-        <SessionFilesSection sessionId={sessionId} />
+        {remoteSshEnabled && session?.workspaceId && remoteSsh ? (
+          <div className="h-full flex flex-col min-h-0">
+            <div className="flex items-center justify-between px-4 pt-4 pb-2 shrink-0 select-none">
+              <span className="text-xs font-medium text-muted-foreground">Files</span>
+              <div className="flex items-center gap-1 rounded-[8px] bg-foreground/5 p-1">
+                <button
+                  type="button"
+                  onClick={() => setFilesView('session')}
+                  className={cn(
+                    'px-2 py-1 text-xs rounded-[6px] transition-colors',
+                    filesView === 'session' ? 'bg-background shadow-minimal' : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  Session
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFilesView('remote')}
+                  className={cn(
+                    'px-2 py-1 text-xs rounded-[6px] transition-colors',
+                    filesView === 'remote' ? 'bg-background shadow-minimal' : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  Remote
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-hidden">
+              {filesView === 'remote' ? (
+                <RemoteWorkspaceFilesSection
+                  workspaceId={session.workspaceId}
+                  remoteSsh={remoteSsh}
+                  workingDirectory={session.workingDirectory}
+                  showHeader={false}
+                />
+              ) : (
+                <SessionFilesSection sessionId={sessionId} showHeader={false} />
+              )}
+            </div>
+          </div>
+        ) : (
+          <SessionFilesSection sessionId={sessionId} />
+        )}
       </div>
     </div>
   )

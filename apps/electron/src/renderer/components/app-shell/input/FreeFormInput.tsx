@@ -55,7 +55,10 @@ import { applySmartTypography } from '@/lib/smart-typography'
 import { AttachmentPreview } from '../AttachmentPreview'
 import { MODELS, getModelShortName, getModelContextWindow, isClaudeModel } from '@config/models'
 import { useOptionalAppShellContext } from '@/context/AppShellContext'
+import { useI18n } from '@/context/I18nContext'
 import { EditPopover, getEditConfig } from '@/components/ui/EditPopover'
+import { RemoteSshDialog, type RemoteSshSettings } from '@/components/ui/remote-ssh-dialog'
+import { RemoteFolderPickerDialog } from '@/components/ui/remote-folder-picker-dialog'
 import { SourceAvatar } from '@/components/ui/source-avatar'
 import { FreeFormInputContextBadge } from './FreeFormInputContextBadge'
 import type { FileAttachment, LoadedSource, LoadedSkill } from '../../../../shared/types'
@@ -241,6 +244,7 @@ export function FreeFormInput({
   // Read custom model and workspace info from context.
   // Uses optional variant so playground (no provider) doesn't crash.
   const appShellCtx = useOptionalAppShellContext()
+  const { t } = useI18n()
   const customModel = appShellCtx?.customModel ?? null
   // Access todoStates and onTodoStateChange from context for the # menu state picker
   const todoStates = appShellCtx?.todoStates ?? []
@@ -258,6 +262,33 @@ export function FreeFormInput({
     const pathParts = workspaceRootPath.split('/').filter(Boolean)
     return pathParts[pathParts.length - 1] || workspaceId
   }, [workspaceRootPath, workspaceId])
+
+  // Workspace-level Remote SSH config (used for remote file @mentions).
+  const [workspaceRemoteSsh, setWorkspaceRemoteSsh] = React.useState<RemoteSshSettings | null>(null)
+  React.useEffect(() => {
+    let cancelled = false
+    const load = async () => {
+      if (!workspaceId || !window.electronAPI?.getWorkspaceSettings) {
+        if (!cancelled) setWorkspaceRemoteSsh(null)
+        return
+      }
+      try {
+        const settings = await window.electronAPI.getWorkspaceSettings(workspaceId)
+        if (!cancelled) setWorkspaceRemoteSsh(settings?.remoteSsh ?? null)
+      } catch {
+        if (!cancelled) setWorkspaceRemoteSsh(null)
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [workspaceId])
+
+  const remoteSshEnabled = !!(workspaceRemoteSsh?.enabled && workspaceRemoteSsh.host && workspaceRemoteSsh.rootPath)
+  const mentionBasePath = remoteSshEnabled
+    ? (workingDirectory ?? '')
+    : (workingDirectory ?? sessionFolderPath ?? '')
 
   // Shuffle placeholder order once per mount so each session feels fresh
   const shuffledPlaceholder = React.useMemo(
@@ -688,10 +719,12 @@ export function FreeFormInput({
     inputRef: richInputRef,
     skills,
     sources,
-    basePath: workingDirectory,
+    basePath: mentionBasePath,
     onSelect: handleMentionSelect,
     // Use workspace slug (not UUID) for SDK skill qualification
     workspaceId: workspaceSlug,
+    workspaceUuid: workspaceId,
+    sshEnabled: remoteSshEnabled,
   })
 
   // Inline label menu hook (for #labels)
@@ -1339,7 +1372,7 @@ export function FreeFormInput({
             hasSelection={attachments.length > 0}
             showChevron={false}
             onClick={handleAttachClick}
-            tooltip="Attach files"
+            tooltip={t('input.tooltip.attachFiles')}
             disabled={disabled}
           />
 
@@ -1384,12 +1417,12 @@ export function FreeFormInput({
                 }
                 label={
                   optimisticSourceSlugs.length === 0
-                    ? "Choose Sources"
+                    ? t('input.sources.choose')
                     : (() => {
                         const enabledSources = sources.filter(s => optimisticSourceSlugs.includes(s.config.slug))
                         if (enabledSources.length === 1) return enabledSources[0].config.name
                         if (enabledSources.length === 2) return enabledSources.map(s => s.config.name).join(', ')
-                        return `${enabledSources.length} sources`
+                        return t('input.sources.count', { count: enabledSources.length })
                       })()
                 }
                 isExpanded={isEmptySession}
@@ -1413,7 +1446,7 @@ export function FreeFormInput({
                   }
                   setSourceDropdownOpen(!sourceDropdownOpen)
                 }}
-                tooltip="Sources"
+                tooltip={t('input.sources.tooltip')}
               />
               {sourceDropdownOpen && sourceDropdownPosition && ReactDOM.createPortal(
                 <>
@@ -1434,9 +1467,9 @@ export function FreeFormInput({
                   >
                     {sources.length === 0 ? (
                       <div className="text-xs text-muted-foreground p-3 select-none">
-                        No sources configured.
+                        {t('input.sources.noneConfigured')}
                         <br />
-                        Add sources in Settings.
+                        {t('input.sources.addInSettings')}
                       </div>
                     ) : (
                       <CommandPrimitive
@@ -1448,7 +1481,7 @@ export function FreeFormInput({
                             ref={sourceFilterInputRef}
                             value={sourceFilter}
                             onValueChange={setSourceFilter}
-                            placeholder="Search sources..."
+                            placeholder={t('input.sources.searchPlaceholder')}
                             className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground placeholder:select-none"
                           />
                         </div>
@@ -1506,6 +1539,7 @@ export function FreeFormInput({
           {/* 3. Working Directory Selector Badge */}
           {onWorkingDirectoryChange && (
             <WorkingDirectoryBadge
+              workspaceId={workspaceId}
               workingDirectory={workingDirectory}
               onWorkingDirectoryChange={onWorkingDirectoryChange}
               sessionFolderPath={sessionFolderPath}
@@ -1761,22 +1795,35 @@ function formatPathForDisplay(path: string, homeDir: string): string {
  * Uses cmdk for filterable folder list when there are more than 5 recent folders.
  */
 function WorkingDirectoryBadge({
+  workspaceId,
   workingDirectory,
   onWorkingDirectoryChange,
   sessionFolderPath,
   isEmptySession = false,
 }: {
+  workspaceId?: string
   workingDirectory?: string
   onWorkingDirectoryChange: (path: string) => void
   sessionFolderPath?: string
   isEmptySession?: boolean
 }) {
+  const { t } = useI18n()
   const [recentDirs, setRecentDirs] = React.useState<string[]>([])
   const [popoverOpen, setPopoverOpen] = React.useState(false)
   const [homeDir, setHomeDir] = React.useState<string>('')
   const [gitBranch, setGitBranch] = React.useState<string | null>(null)
   const [filter, setFilter] = React.useState('')
   const inputRef = React.useRef<HTMLInputElement>(null)
+  const [remoteSsh, setRemoteSsh] = React.useState<RemoteSshSettings | null>(null)
+  const [remoteSshDialogOpen, setRemoteSshDialogOpen] = React.useState(false)
+  const [remoteFolderPickerOpen, setRemoteFolderPickerOpen] = React.useState(false)
+  const [remoteSshDraft, setRemoteSshDraft] = React.useState<RemoteSshSettings>({
+    enabled: false,
+    host: '',
+    rootPath: '',
+    port: undefined,
+    args: undefined,
+  })
 
   // Load home directory and recent directories on mount
   React.useEffect(() => {
@@ -1809,15 +1856,91 @@ function WorkingDirectoryBadge({
     }
   }, [popoverOpen])
 
+  const loadRemoteSsh = React.useCallback(async (): Promise<RemoteSshSettings | null> => {
+    if (!workspaceId || !window.electronAPI) return null
+    const settings = await window.electronAPI.getWorkspaceSettings(workspaceId)
+    const next = settings?.remoteSsh ?? null
+    setRemoteSsh(next)
+    return next
+  }, [workspaceId])
+
+  // Load remote SSH config on mount/workspace change, and refresh when opening the menu
+  React.useEffect(() => {
+    if (!workspaceId || !window.electronAPI) return
+    loadRemoteSsh().catch((err) => {
+      console.error('[WorkingDirectoryBadge] Failed to load workspace settings:', err)
+    })
+  }, [workspaceId, loadRemoteSsh])
+
+  React.useEffect(() => {
+    if (!popoverOpen) return
+    if (!workspaceId || !window.electronAPI) return
+    loadRemoteSsh().catch((err) => {
+      console.error('[WorkingDirectoryBadge] Failed to refresh remote SSH settings:', err)
+    })
+  }, [popoverOpen, workspaceId, loadRemoteSsh])
+
+  const handleConfigureRemoteSsh = async () => {
+    if (!workspaceId || !window.electronAPI) return
+    setPopoverOpen(false)
+    try {
+      const current = await loadRemoteSsh()
+      setRemoteSshDraft(current ?? {
+        enabled: false,
+        host: '',
+        rootPath: '',
+        port: undefined,
+        args: undefined,
+      })
+      setRemoteSshDialogOpen(true)
+    } catch (err) {
+      console.error('[WorkingDirectoryBadge] Failed to open Remote SSH dialog:', err)
+      toast.error(t('common.unknownError'))
+    }
+  }
+
+  const handleSaveRemoteSsh = async (value: RemoteSshSettings) => {
+    if (!workspaceId || !window.electronAPI) return
+
+    const trimmedHost = value.host.trim()
+    const trimmedRootPath = value.rootPath.trim()
+    const normalized: RemoteSshSettings = {
+      ...value,
+      host: trimmedHost,
+      rootPath: trimmedRootPath,
+    }
+
+    if (!normalized.host || !normalized.rootPath) {
+      normalized.enabled = false
+    }
+
+    setRemoteSshDraft(normalized)
+    setRemoteSsh(normalized)
+    setRemoteSshDialogOpen(false)
+
+    try {
+      await window.electronAPI.updateWorkspaceSetting(workspaceId, 'remoteSsh', normalized)
+    } catch (err) {
+      console.error('[WorkingDirectoryBadge] Failed to save Remote SSH settings:', err)
+      toast.error(t('common.unknownError'))
+    }
+  }
+
   const handleChooseFolder = async () => {
     if (!window.electronAPI) return
     setPopoverOpen(false)
-    const selectedPath = await window.electronAPI.openFolderDialog()
-    if (selectedPath) {
-      addRecentDir(selectedPath)
-      setRecentDirs(getRecentDirs())
-      onWorkingDirectoryChange(selectedPath)
+
+    const isRemoteMode = !!(remoteSsh?.enabled && remoteSsh.host && remoteSsh.rootPath)
+    if (isRemoteMode) {
+      setRemoteFolderPickerOpen(true)
+      return
     }
+
+    const selectedPath = await window.electronAPI.openFolderDialog()
+    if (!selectedPath) return
+    addRecentDir(selectedPath)
+    setRecentDirs(getRecentDirs())
+    onWorkingDirectoryChange(selectedPath)
   }
 
   const handleSelectRecent = (path: string) => {
@@ -1828,15 +1951,28 @@ function WorkingDirectoryBadge({
   }
 
   const handleReset = () => {
-    if (sessionFolderPath) {
-      onWorkingDirectoryChange(sessionFolderPath)
+    const isRemoteMode = !!(remoteSsh?.enabled && remoteSsh.host && remoteSsh.rootPath)
+    if (isRemoteMode) {
+      onWorkingDirectoryChange('')
       setPopoverOpen(false)
+      return
     }
+
+    if (!sessionFolderPath) return
+    onWorkingDirectoryChange(sessionFolderPath)
+    setPopoverOpen(false)
   }
 
-  // Filter out current directory from recent list and sort alphabetically by folder name
+  const isRemoteMode = !!(remoteSsh?.enabled && remoteSsh.host && remoteSsh.rootPath)
+
+  const isWindowsAbsolutePath = (p: string) => /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('\\\\')
+
+  // Filter out current directory from recent list and sort alphabetically by folder name.
+  // In SSH mode, only show "remote-like" paths (relative or POSIX absolute) so selecting
+  // a local Windows path can't silently become a no-op on the remote.
   const filteredRecent = recentDirs
     .filter(p => p !== workingDirectory)
+    .filter(p => (isRemoteMode ? !isWindowsAbsolutePath(p) : true))
     .sort((a, b) => {
       const nameA = getPathBasename(a).toLowerCase()
       const nameB = getPathBasename(b).toLowerCase()
@@ -1845,12 +1981,19 @@ function WorkingDirectoryBadge({
   // Show filter input only when more than 5 recent folders
   const showFilter = filteredRecent.length > 5
 
-  // Determine label - "Work in Folder" if not set or at session root, otherwise folder name
-  const hasFolder = !!workingDirectory && workingDirectory !== sessionFolderPath
+  // Determine label - "Work in Folder" if not set or at session root (local mode),
+  // otherwise folder name. In SSH mode, sessionFolderPath is local and irrelevant.
+  const hasFolder = isRemoteMode
+    ? !!workingDirectory
+    : (!!workingDirectory && workingDirectory !== sessionFolderPath)
   const folderName = hasFolder ? (getPathBasename(workingDirectory) || 'Folder') : 'Work in Folder'
 
-  // Show reset option when a folder is selected and it differs from session folder
-  const showReset = hasFolder && sessionFolderPath && sessionFolderPath !== workingDirectory
+  // Show reset option when a folder is selected.
+  // - SSH mode: reset clears back to remote root
+  // - Local mode: reset returns to session folder
+  const showReset = isRemoteMode
+    ? hasFolder
+    : (hasFolder && sessionFolderPath && sessionFolderPath !== workingDirectory)
 
   // Styles matching todo-filter-menu.tsx for consistency
   const MENU_CONTAINER_STYLE = 'min-w-[200px] max-w-[400px] overflow-hidden rounded-[8px] bg-background text-foreground shadow-modal-small p-0'
@@ -1858,6 +2001,7 @@ function WorkingDirectoryBadge({
   const MENU_ITEM_STYLE = 'flex cursor-pointer select-none items-center gap-2 rounded-[6px] px-3 py-1.5 text-[13px] outline-none'
 
   return (
+    <>
     <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
       <PopoverTrigger asChild>
         <span className="shrink min-w-0 overflow-hidden">
@@ -1874,6 +2018,13 @@ function WorkingDirectoryBadge({
                   <span className="font-medium">Working directory</span>
                   <span className="text-xs opacity-70">{formatPathForDisplay(workingDirectory, homeDir)}</span>
                   {gitBranch && <span className="text-xs opacity-70">on {gitBranch}</span>}
+                  {remoteSsh?.host && remoteSsh.rootPath && (
+                    <span className="text-xs opacity-70">
+                      {remoteSsh.enabled
+                        ? t('settings.workspace.advanced.remoteSsh.enabled', { host: remoteSsh.host, path: remoteSsh.rootPath })
+                        : t('settings.workspace.advanced.remoteSsh.configured', { host: remoteSsh.host, path: remoteSsh.rootPath })}
+                    </span>
+                  )}
                 </span>
               ) : "Choose working directory"
             }
@@ -1953,6 +2104,15 @@ function WorkingDirectoryBadge({
             >
               Choose Folder...
             </button>
+            {workspaceId && window.electronAPI && (
+              <button
+                type="button"
+                onClick={handleConfigureRemoteSsh}
+                className={cn(MENU_ITEM_STYLE, 'w-full hover:bg-foreground/5')}
+              >
+                {t('settings.workspace.remoteSsh.dialog.title')}...
+              </button>
+            )}
             {showReset && (
               <button
                 type="button"
@@ -1966,5 +2126,30 @@ function WorkingDirectoryBadge({
         </CommandPrimitive>
       </PopoverContent>
     </Popover>
+    {workspaceId && window.electronAPI && isRemoteMode && remoteSsh && (
+      <RemoteFolderPickerDialog
+        open={remoteFolderPickerOpen}
+        onOpenChange={setRemoteFolderPickerOpen}
+        workspaceId={workspaceId}
+        remoteSsh={remoteSsh}
+        value={workingDirectory}
+        onSelect={(relPath) => {
+          addRecentDir(relPath)
+          setRecentDirs(getRecentDirs())
+          onWorkingDirectoryChange(relPath)
+        }}
+      />
+    )}
+    {workspaceId && window.electronAPI && (
+      <RemoteSshDialog
+        open={remoteSshDialogOpen}
+        onOpenChange={setRemoteSshDialogOpen}
+        value={remoteSshDraft}
+        onValueChange={setRemoteSshDraft}
+        onSubmit={handleSaveRemoteSsh}
+        workspaceId={workspaceId}
+      />
+    )}
+    </>
   )
 }

@@ -5,6 +5,7 @@ import * as Sentry from '@sentry/react'
 import { captureConsoleIntegration } from '@sentry/react'
 import { Provider as JotaiProvider } from 'jotai'
 import App from './App'
+import { I18nProvider } from './context/I18nContext'
 import { ThemeProvider } from './context/ThemeContext'
 import { Toaster } from '@/components/ui/sonner'
 import './index.css'
@@ -99,10 +100,12 @@ function Root() {
   }, [])
 
   return (
-    <ThemeProvider activeWorkspaceId={workspaceId}>
-      <App />
-      <Toaster />
-    </ThemeProvider>
+    <I18nProvider>
+      <ThemeProvider activeWorkspaceId={workspaceId}>
+        <App />
+        <Toaster />
+      </ThemeProvider>
+    </I18nProvider>
   )
 }
 

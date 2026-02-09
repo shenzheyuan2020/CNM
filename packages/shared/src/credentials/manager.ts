@@ -266,6 +266,22 @@ export class CredentialManager {
     }
   }
 
+  /** Get SSH password for a workspace */
+  async getSshPassword(workspaceId: string): Promise<string | null> {
+    const cred = await this.get({ type: 'ssh_password', workspaceId });
+    return cred?.value || null;
+  }
+
+  /** Set SSH password for a workspace */
+  async setSshPassword(workspaceId: string, password: string): Promise<void> {
+    await this.set({ type: 'ssh_password', workspaceId }, { value: password });
+  }
+
+  /** Delete SSH password for a workspace */
+  async deleteSshPassword(workspaceId: string): Promise<boolean> {
+    return await this.delete({ type: 'ssh_password', workspaceId });
+  }
+
   /** Check if a credential is expired (with 5-minute buffer) */
   isExpired(credential: StoredCredential): boolean {
     if (!credential.expiresAt) return false;

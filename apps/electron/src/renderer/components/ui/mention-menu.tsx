@@ -423,6 +423,10 @@ export interface UseInlineMentionOptions {
   onSelect: (item: MentionItem) => void
   /** Workspace ID for fully-qualified skill names */
   workspaceId?: string
+  /** Workspace UUID for IPC calls (e.g. SSH file search) */
+  workspaceUuid?: string
+  /** Whether this workspace should route file search through SSH */
+  sshEnabled?: boolean
 }
 
 export interface UseInlineMentionReturn {
@@ -444,6 +448,8 @@ export function useInlineMention({
   basePath,
   onSelect,
   workspaceId,
+  workspaceUuid,
+  sshEnabled,
 }: UseInlineMentionOptions): UseInlineMentionReturn {
   const [isOpen, setIsOpen] = React.useState(false)
   const [filter, setFilter] = React.useState('')
@@ -454,6 +460,7 @@ export function useInlineMention({
   const [position, setPosition] = React.useState({ x: 0, y: 0 })
   const [atStart, setAtStart] = React.useState(-1)
   const [fileResults, setFileResults] = React.useState<MentionItem[]>([])
+  const [isSearching, setIsSearching] = React.useState(false)
   const fileSearchTimeout = React.useRef<ReturnType<typeof setTimeout> | null>(null)
   // Cache of raw IPC file search results for the current menu session.
   // Allows instant client-side filtering when user edits the query (add/delete chars)
@@ -540,8 +547,13 @@ export function useInlineMention({
       // Cache-first file search: if cache has entries from a previous IPC call,
       // filter client-side instantly (no IPC, no debounce). Otherwise fire a
       // debounced IPC to populate the cache. Cache clears when menu closes.
-      window.electronAPI.debugLog('[mention] filterText:', filterText, 'basePath:', basePath, 'cacheSize:', fileCache.current.length)
-      if (basePath && filterText.length >= 1) {
+      const canSshSearch = !!(sshEnabled && workspaceUuid && window.electronAPI?.sshSearch)
+      const canLocalSearch = !!(basePath && window.electronAPI?.searchFiles)
+      const searchBase = basePath ?? ''
+
+      window.electronAPI.debugLog('[mention] filterText:', filterText, 'basePath:', basePath, 'cacheSize:', fileCache.current.length, 'sshEnabled:', !!canSshSearch)
+
+      if (filterText.length >= 1 && (canSshSearch || canLocalSearch)) {
         if (fileCache.current.length > 0) {
           // Cache exists — filter client-side instantly, no IPC needed
           if (fileSearchTimeout.current) {
@@ -552,14 +564,24 @@ export function useInlineMention({
           window.electronAPI.debugLog('[mention] cache hit:', filtered.length, 'items')
           setFileResults(filtered)
           setCommittedFilter(filterText)
+          setIsSearching(false)
         } else {
           // First search — fire debounced IPC to populate cache
           if (fileSearchTimeout.current) clearTimeout(fileSearchTimeout.current)
 
           fileSearchTimeout.current = setTimeout(async () => {
             try {
-              window.electronAPI.debugLog('[mention] calling IPC searchFiles:', basePath, filterText)
-              const results = await window.electronAPI.searchFiles(basePath, filterText)
+              setIsSearching(true)
+              if (canSshSearch) {
+                window.electronAPI.debugLog('[mention] calling IPC sshSearch:', workspaceUuid, searchBase, filterText)
+              } else {
+                window.electronAPI.debugLog('[mention] calling IPC searchFiles:', searchBase, filterText)
+              }
+
+              const results = canSshSearch
+                ? await window.electronAPI.sshSearch(workspaceUuid!, searchBase, filterText)
+                : await window.electronAPI.searchFiles(searchBase, filterText)
+
               window.electronAPI.debugLog('[mention] IPC returned:', results?.length, 'results')
               fileCache.current = results
               const filtered = filterCacheResults(fileCache.current, filterText)
@@ -568,17 +590,20 @@ export function useInlineMention({
               setCommittedFilter(filterText)
             } catch (err) {
               window.electronAPI.debugLog('[mention] IPC searchFiles error:', String(err))
+            } finally {
+              setIsSearching(false)
             }
           }, 150)
         }
       } else {
-        window.electronAPI.debugLog('[mention] skipping file search (no basePath or empty filter)')
+        window.electronAPI.debugLog('[mention] skipping file search (no basePath/IPC or empty filter)')
         if (fileSearchTimeout.current) {
           clearTimeout(fileSearchTimeout.current)
           fileSearchTimeout.current = null
         }
         setFileResults([])
         setCommittedFilter(filterText)
+        setIsSearching(false)
       }
 
       if (inputRef.current) {
@@ -609,6 +634,7 @@ export function useInlineMention({
       setFilter('')
       setCommittedFilter('')
       setAtStart(-1)
+      setIsSearching(false)
       // Clear file search state and cache when menu closes
       if (fileSearchTimeout.current) {
         clearTimeout(fileSearchTimeout.current)
@@ -617,7 +643,7 @@ export function useInlineMention({
       setFileResults([])
       fileCache.current = []
     }
-  }, [inputRef, basePath])
+  }, [inputRef, basePath, sshEnabled, workspaceUuid])
 
   const handleSelect = React.useCallback((item: MentionItem): { value: string; cursorPosition: number } => {
     let result = ''
@@ -654,6 +680,7 @@ export function useInlineMention({
     onSelect(item)
     setIsOpen(false)
     setCommittedFilter('')
+    setIsSearching(false)
     // Clear file search state and cache to prevent stale results on next open
     if (fileSearchTimeout.current) {
       clearTimeout(fileSearchTimeout.current)
@@ -670,6 +697,7 @@ export function useInlineMention({
     setFilter('')
     setCommittedFilter('')
     setAtStart(-1)
+    setIsSearching(false)
     // Clear file search state and cache to prevent stale results on next open
     if (fileSearchTimeout.current) {
       clearTimeout(fileSearchTimeout.current)
@@ -684,7 +712,7 @@ export function useInlineMention({
     filter: committedFilter,
     position,
     sections,
-    isSearching: false,
+    isSearching,
     handleInputChange,
     close,
     handleSelect,
