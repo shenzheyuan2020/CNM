@@ -1,4 +1,17 @@
-# Craft Agents
+# Craft Agents (Modified Fork)
+
+> **⚠️ This is a modified fork of [Craft Agents](https://github.com/nicobailon/craft-agents-oss) by Craft Docs Ltd.**
+>
+> Original repository: https://github.com/nicobailon/craft-agents-oss
+> Licensed under Apache License 2.0
+>
+> ## Modifications in this fork:
+> - ✨ **Remote Agent Mode** - Run Claude Code CLI on remote machines via SSH
+> - 🔐 **SSH Password Authentication** - Support for password-based SSH connections
+> - 🔄 **SSH Connection Pooling** - ControlMaster for faster repeated connections (Unix/Mac)
+> - 📁 **Remote File Browser** - Browse remote directories in the sidebar
+> - 🔍 **Auto-detection** - Automatically detect remote Claude CLI path and home directory
+> - 🌐 **i18n Infrastructure** - Internationalization support foundation
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg)](CODE_OF_CONDUCT.md)
